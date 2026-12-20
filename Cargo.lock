@@ -747,13 +747,15 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plutochat"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "base64 0.22.1",
  "crossterm",
  "dirs",
  "futures-util",
  "ratatui",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

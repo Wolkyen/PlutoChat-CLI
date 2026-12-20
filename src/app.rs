@@ -13,7 +13,9 @@ use crate::tools;
 pub enum Screen {
     Onboarding,
     OnboardingFly,
+    PlutoKey,
     FlyKey,
+    Settings,
     Chat,
 }
 
@@ -37,16 +39,55 @@ pub enum KeyTarget {
     Fly,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SlashCommand {
+    pub cmd: &'static str,
+    pub desc: &'static str,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand { cmd: "/settings", desc: "Open settings" },
+    SlashCommand { cmd: "/clear", desc: "Clear conversation" },
+    SlashCommand { cmd: "/key", desc: "Update Wolkyen API key" },
+    SlashCommand { cmd: "/fly", desc: "Set Fly API key" },
+    SlashCommand { cmd: "/fly clear", desc: "Remove Fly API key" },
+    SlashCommand { cmd: "/quit", desc: "Exit PlutoChat" },
+    SlashCommand { cmd: "/exit", desc: "Exit PlutoChat" },
+];
+
+pub const SETTINGS_COUNT: usize = 6;
+
+const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
+    None,
+    Some(30),
+    Some(60),
+    Some(120),
+    Some(300),
+    Some(900),
+    Some(1800),
+    Some(3600),
+];
+
 pub struct App {
     pub screen: Screen,
     pub api_key: String,
     pub fly_api_key: Option<String>,
+    pub bash_enabled: bool,
+    pub bash_timeout_secs: Option<u64>,
+    pub web_search_enabled: bool,
+    pub web_search_max_per_turn: u8,
+
     pub key_input: TextInput,
     pub show_key: bool,
     pub key_checking: bool,
     pub key_error: Option<String>,
+    key_return_screen: Screen,
+
+    pub settings_index: usize,
+    pub settings_notice: Option<String>,
 
     pub input: TextInput,
+    pub slash_selected: usize,
     pub messages: Vec<ChatItem>,
     api_history: Vec<ApiMessage>,
     pub scroll_from_bottom: usize,
@@ -62,6 +103,9 @@ pub struct App {
     // Tool execution & approval state
     tool_queue: VecDeque<ToolCall>,
     pub pending_approval: Option<PendingBash>,
+    pub approval_view_full: bool,
+    pub approval_scroll: usize,
+    pub approval_max_scroll: usize,
     active_tool_call_id: Option<String>,
     pub tool_status: Option<String>,
     web_searches_this_turn: u8,
@@ -92,9 +136,9 @@ impl App {
         let (tool_tx, tool_rx) = mpsc::unbounded_channel();
         let no_color = std::env::var_os("NO_COLOR").is_some();
 
-        let (screen, api_key, fly_api_key, from_initial_onboarding) = match existing_config {
-            Some(cfg) => (Screen::Chat, cfg.api_key, cfg.fly_api_key, false),
-            None => (Screen::Onboarding, String::new(), None, true),
+        let (screen, cfg, from_initial_onboarding) = match existing_config {
+            Some(cfg) => (Screen::Chat, cfg, false),
+            None => (Screen::Onboarding, Config::default(), true),
         };
 
         let http = reqwest::Client::builder()
@@ -104,14 +148,24 @@ impl App {
 
         Self {
             screen,
-            api_key,
-            fly_api_key,
+            api_key: cfg.api_key,
+            fly_api_key: cfg.fly_api_key,
+            bash_enabled: cfg.bash_enabled,
+            bash_timeout_secs: cfg.bash_timeout_secs,
+            web_search_enabled: cfg.web_search_enabled,
+            web_search_max_per_turn: cfg.web_search_max_per_turn,
+
             key_input: TextInput::new(),
             show_key: false,
             key_checking: false,
             key_error: None,
+            key_return_screen: Screen::Chat,
+
+            settings_index: 0,
+            settings_notice: None,
 
             input: TextInput::new(),
+            slash_selected: 0,
             messages: Vec::new(),
             api_history: Vec::new(),
             scroll_from_bottom: 0,
@@ -126,6 +180,9 @@ impl App {
 
             tool_queue: VecDeque::new(),
             pending_approval: None,
+            approval_view_full: false,
+            approval_scroll: 0,
+            approval_max_scroll: 0,
             active_tool_call_id: None,
             tool_status: None,
             web_searches_this_turn: 0,
@@ -149,12 +206,208 @@ impl App {
         }
     }
 
-    pub fn cancel_fly_key_prompt(&mut self) {
+    pub fn current_config(&self) -> Config {
+        Config {
+            api_key: self.api_key.clone(),
+            fly_api_key: self.fly_api_key.clone(),
+            bash_enabled: self.bash_enabled,
+            bash_timeout_secs: self.bash_timeout_secs,
+            web_search_enabled: self.web_search_enabled,
+            web_search_max_per_turn: self.web_search_max_per_turn,
+        }
+    }
+
+    pub fn save_config(&self) -> Result<(), String> {
+        self.current_config()
+            .save()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to save config: {e}"))
+    }
+
+    pub fn effective_web_search(&self) -> bool {
+        self.web_search_enabled && self.fly_api_key.is_some()
+    }
+
+    pub fn filtered_slash_commands(&self) -> Vec<&'static SlashCommand> {
+        if self.screen != Screen::Chat || self.pending_approval.is_some() || self.is_busy() {
+            return Vec::new();
+        }
+        let text = self.input.text();
+        if !text.starts_with('/') || text.contains('\n') {
+            return Vec::new();
+        }
+        let needle = text.to_lowercase();
+        SLASH_COMMANDS
+            .iter()
+            .filter(|c| c.cmd.starts_with(&needle))
+            .collect()
+    }
+
+    pub fn clamp_slash_selection(&mut self) {
+        let len = self.filtered_slash_commands().len();
+        if len == 0 {
+            self.slash_selected = 0;
+        } else if self.slash_selected >= len {
+            self.slash_selected = len - 1;
+        }
+    }
+
+    pub fn slash_move_up(&mut self) {
+        let len = self.filtered_slash_commands().len();
+        if len == 0 {
+            return;
+        }
+        if self.slash_selected == 0 {
+            self.slash_selected = len - 1;
+        } else {
+            self.slash_selected -= 1;
+        }
+    }
+
+    pub fn slash_move_down(&mut self) {
+        let len = self.filtered_slash_commands().len();
+        if len == 0 {
+            return;
+        }
+        self.slash_selected = (self.slash_selected + 1) % len;
+    }
+
+    pub fn slash_autocomplete(&mut self) -> bool {
+        let matches = self.filtered_slash_commands();
+        let Some(cmd) = matches.get(self.slash_selected) else {
+            return false;
+        };
+        self.input.clear();
+        self.input.insert_str(cmd.cmd);
+        self.clamp_slash_selection();
+        true
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_notice = None;
+        self.screen = Screen::Settings;
+    }
+
+    pub fn close_settings_and_save(&mut self) {
+        if let Err(err) = self.save_config() {
+            self.settings_notice = Some(err);
+            return;
+        }
+        self.settings_notice = None;
+        self.screen = Screen::Chat;
+    }
+
+    pub fn settings_move_up(&mut self) {
+        self.settings_notice = None;
+        if self.settings_index == 0 {
+            self.settings_index = SETTINGS_COUNT - 1;
+        } else {
+            self.settings_index -= 1;
+        }
+    }
+
+    pub fn settings_move_down(&mut self) {
+        self.settings_notice = None;
+        self.settings_index = (self.settings_index + 1) % SETTINGS_COUNT;
+    }
+
+    pub fn settings_activate(&mut self) {
+        self.settings_notice = None;
+        match self.settings_index {
+            0 => {
+                self.key_input.clear();
+                self.key_error = None;
+                self.show_key = false;
+                self.key_return_screen = Screen::Settings;
+                self.screen = Screen::PlutoKey;
+            }
+            1 => {
+                self.key_input.clear();
+                self.key_error = None;
+                self.show_key = false;
+                self.key_return_screen = Screen::Settings;
+                self.screen = Screen::FlyKey;
+            }
+            2 => {
+                if self.fly_api_key.is_none() {
+                    self.key_input.clear();
+                    self.key_error = None;
+                    self.show_key = false;
+                    self.key_return_screen = Screen::Settings;
+                    self.screen = Screen::FlyKey;
+                } else {
+                    self.web_search_enabled = !self.web_search_enabled;
+                }
+            }
+            3 => self.settings_adjust(1),
+            4 => self.bash_enabled = !self.bash_enabled,
+            5 => self.settings_adjust(1),
+            _ => {}
+        }
+    }
+
+    pub fn settings_adjust(&mut self, dir: i32) {
+        self.settings_notice = None;
+        match self.settings_index {
+            2 => {
+                if self.fly_api_key.is_some() {
+                    self.web_search_enabled = !self.web_search_enabled;
+                } else {
+                    self.settings_notice = Some("Set a Fly API key first".to_string());
+                }
+            }
+            3 => {
+                let cur = self.web_search_max_per_turn as i32;
+                let next = (cur + dir).clamp(1, 10);
+                self.web_search_max_per_turn = next as u8;
+            }
+            4 => {
+                self.bash_enabled = !self.bash_enabled;
+            }
+            5 => {
+                let idx = BASH_TIMEOUT_PRESETS
+                    .iter()
+                    .position(|&v| v == self.bash_timeout_secs)
+                    .unwrap_or(0) as i32;
+                let len = BASH_TIMEOUT_PRESETS.len() as i32;
+                let next = (idx + dir).rem_euclid(len) as usize;
+                self.bash_timeout_secs = BASH_TIMEOUT_PRESETS[next];
+            }
+            _ => {}
+        }
+    }
+
+    pub fn settings_clear_selected(&mut self) {
+        self.settings_notice = None;
+        match self.settings_index {
+            1 => {
+                self.fly_api_key = None;
+                self.settings_notice = Some("Fly API key cleared".to_string());
+            }
+            5 => {
+                self.bash_timeout_secs = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cancel_key_prompt(&mut self) {
         self.key_input.clear();
         self.key_error = None;
         self.key_checking = false;
-        self.from_initial_onboarding = false;
-        self.screen = Screen::Chat;
+        match self.screen {
+            Screen::Onboarding => {
+                self.should_quit = true;
+            }
+            Screen::OnboardingFly => {
+                self.from_initial_onboarding = false;
+                self.screen = Screen::Chat;
+            }
+            Screen::PlutoKey | Screen::FlyKey => {
+                self.screen = self.key_return_screen;
+            }
+            Screen::Settings | Screen::Chat => {}
+        }
     }
 
     pub fn clear_chat(&mut self) {
@@ -175,7 +428,6 @@ impl App {
         let key = self.key_input.text().trim().to_string();
         if key.is_empty() {
             if self.screen == Screen::OnboardingFly {
-                // Step 2 of onboarding is optional: empty Enter skips straight to chat
                 self.key_input.clear();
                 self.key_error = None;
                 self.show_key = false;
@@ -215,19 +467,27 @@ impl App {
             Ok(()) => {
                 match target {
                     KeyTarget::Pluto => self.api_key = key,
-                    KeyTarget::Fly => self.fly_api_key = Some(key),
+                    KeyTarget::Fly => {
+                        self.fly_api_key = Some(key);
+                        self.web_search_enabled = true;
+                    }
                 }
-                let cfg = Config {
-                    api_key: self.api_key.clone(),
-                    fly_api_key: self.fly_api_key.clone(),
-                };
-                match cfg.save() {
-                    Ok(_) => {
+                match self.save_config() {
+                    Ok(()) => {
                         self.key_input.clear();
                         self.key_error = None;
                         self.show_key = false;
                         if target == KeyTarget::Pluto && self.from_initial_onboarding {
                             self.screen = Screen::OnboardingFly;
+                        } else if self.screen == Screen::PlutoKey || self.screen == Screen::FlyKey {
+                            let dest = self.key_return_screen;
+                            self.screen = dest;
+                            if dest == Screen::Chat && target == KeyTarget::Fly {
+                                self.messages.push(ChatItem::ToolNote(
+                                    "web search enabled (Fly)".to_string(),
+                                ));
+                                self.scroll_from_bottom = 0;
+                            }
                         } else {
                             self.from_initial_onboarding = false;
                             self.screen = Screen::Chat;
@@ -239,8 +499,7 @@ impl App {
                             }
                         }
                     }
-                    Err(e) => {
-                        let msg = format!("Failed to save key: {e}");
+                    Err(msg) => {
                         if in_chat {
                             self.messages.push(ChatItem::Error(msg));
                         } else {
@@ -265,7 +524,21 @@ impl App {
             return;
         }
 
-        let raw = self.input.take();
+        // If the slash command menu is open and user presses Enter, execute the highlighted command
+        let matches = self.filtered_slash_commands();
+        let raw = if !matches.is_empty() {
+            let selected = matches
+                .get(self.slash_selected)
+                .map(|c| c.cmd.to_string())
+                .unwrap_or_else(|| self.input.text().to_string());
+            self.input.clear();
+            self.slash_selected = 0;
+            selected
+        } else {
+            self.slash_selected = 0;
+            self.input.take()
+        };
+
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
@@ -277,33 +550,32 @@ impl App {
                 return;
             }
             "/clear" => {
-                self.messages.clear();
-                self.api_history.clear();
-                self.scroll_from_bottom = 0;
-                self.current_tps = 0.0;
+                self.clear_chat();
+                return;
+            }
+            "/settings" => {
+                self.open_settings();
                 return;
             }
             "/key" => {
                 self.key_input.clear();
                 self.key_error = None;
                 self.show_key = false;
-                self.screen = Screen::Onboarding;
+                self.key_return_screen = Screen::Chat;
+                self.screen = Screen::PlutoKey;
                 return;
             }
             "/fly" => {
                 self.key_input.clear();
                 self.key_error = None;
                 self.show_key = false;
+                self.key_return_screen = Screen::Chat;
                 self.screen = Screen::FlyKey;
                 return;
             }
             "/fly clear" => {
                 self.fly_api_key = None;
-                let cfg = Config {
-                    api_key: self.api_key.clone(),
-                    fly_api_key: None,
-                };
-                let _ = cfg.save();
+                let _ = self.save_config();
                 self.messages
                     .push(ChatItem::ToolNote("web search disabled".to_string()));
                 self.scroll_from_bottom = 0;
@@ -350,12 +622,12 @@ impl App {
         self.total_stream_tokens = 0.0;
         self.current_tps = 0.0;
 
-        let enable_web_search = self.fly_api_key.is_some();
         let handle = api::stream_chat(
             self.http.clone(),
             self.api_key.clone(),
             self.api_history.clone(),
-            enable_web_search,
+            self.bash_enabled,
+            self.effective_web_search(),
             self.stream_tx.clone(),
         );
         self.active_task = Some(handle);
@@ -372,6 +644,8 @@ impl App {
                 .push(ChatItem::ToolNote("cancelled".to_string()));
         }
         if let Some(pb) = self.pending_approval.take() {
+            self.approval_view_full = false;
+            self.approval_scroll = 0;
             self.api_history.push(ApiMessage::tool_result(
                 pb.tool_call_id,
                 "Cancelled by user.".to_string(),
@@ -467,7 +741,6 @@ impl App {
 
     fn process_next_tool(&mut self) {
         let Some(call) = self.tool_queue.pop_front() else {
-            // All tool calls in this turn finished — let Pluto 1.8 continue
             self.start_assistant_turn();
             return;
         };
@@ -477,6 +750,14 @@ impl App {
 
         match call.function.name.as_str() {
             "bash" => {
+                if !self.bash_enabled {
+                    self.api_history.push(ApiMessage::tool_result(
+                        call.id,
+                        "error: bash tool is disabled in settings.".to_string(),
+                    ));
+                    self.process_next_tool();
+                    return;
+                }
                 let cmd = args
                     .get("command")
                     .and_then(|v| v.as_str())
@@ -495,13 +776,27 @@ impl App {
                     tool_call_id: call.id,
                     command: cmd,
                 });
+                self.approval_view_full = false;
+                self.approval_scroll = 0;
                 self.scroll_from_bottom = 0;
             }
             "web_search" => {
-                if self.web_searches_this_turn >= 2 {
+                if !self.effective_web_search() {
                     self.api_history.push(ApiMessage::tool_result(
                         call.id,
-                        "Web search limit reached for this turn (max 2). Answer with the information already gathered.".to_string(),
+                        "error: web search is disabled or Fly API key is not configured."
+                            .to_string(),
+                    ));
+                    self.process_next_tool();
+                    return;
+                }
+                if self.web_searches_this_turn >= self.web_search_max_per_turn {
+                    self.api_history.push(ApiMessage::tool_result(
+                        call.id,
+                        format!(
+                            "Web search limit reached for this turn (max {}). Answer with the information already gathered.",
+                            self.web_search_max_per_turn
+                        ),
                     ));
                     self.process_next_tool();
                     return;
@@ -523,7 +818,7 @@ impl App {
                 let Some(fly_key) = self.fly_api_key.clone() else {
                     self.api_history.push(ApiMessage::tool_result(
                         call.id,
-                        "error: Fly API key not configured. User can run /fly to enable web search."
+                        "error: Fly API key not configured. User can run /fly or /settings."
                             .to_string(),
                     ));
                     self.process_next_tool();
@@ -563,6 +858,8 @@ impl App {
         let Some(pb) = self.pending_approval.take() else {
             return;
         };
+        self.approval_view_full = false;
+        self.approval_scroll = 0;
         self.messages
             .push(ChatItem::ToolNote(format!("bash: {}", pb.command)));
         self.tool_status = Some("running...".to_string());
@@ -572,8 +869,9 @@ impl App {
         let tx = self.tool_tx.clone();
         let id = pb.tool_call_id;
         let cmd = pb.command;
+        let timeout = self.bash_timeout_secs;
         let handle = tokio::spawn(async move {
-            let out = tools::run_bash(cmd).await;
+            let out = tools::run_bash(cmd, timeout).await;
             let _ = tx.send((id, out));
         });
         self.active_task = Some(handle);
@@ -583,6 +881,8 @@ impl App {
         let Some(pb) = self.pending_approval.take() else {
             return;
         };
+        self.approval_view_full = false;
+        self.approval_scroll = 0;
         self.messages
             .push(ChatItem::ToolNote(format!("denied: {}", pb.command)));
         self.api_history.push(ApiMessage::tool_result(
@@ -591,6 +891,21 @@ impl App {
         ));
         self.scroll_from_bottom = 0;
         self.process_next_tool();
+    }
+
+    pub fn toggle_approval_full(&mut self) {
+        if self.pending_approval.is_some() {
+            self.approval_view_full = !self.approval_view_full;
+            self.approval_scroll = 0;
+        }
+    }
+
+    pub fn approval_scroll_up(&mut self, lines: usize) {
+        self.approval_scroll = self.approval_scroll.saturating_sub(lines);
+    }
+
+    pub fn approval_scroll_down(&mut self, lines: usize) {
+        self.approval_scroll = (self.approval_scroll + lines).min(self.approval_max_scroll);
     }
 
     pub fn handle_tool_result(&mut self, tool_call_id: String, output: String) {

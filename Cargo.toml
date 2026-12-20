@@ -1,6 +1,6 @@
 [package]
 name = "plutochat"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["Wolkyen <https://wolkyen.com>"]
 description = "Minimalist, ultra-lightweight terminal client for Wolkyen Pluto 1.8"
@@ -14,11 +14,13 @@ name = "plutochat"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 crossterm = { version = "0.28", features = ["event-stream"] }
 dirs = "6"
 futures-util = "0.3"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }

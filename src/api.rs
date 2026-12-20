@@ -131,24 +131,28 @@ pub enum StreamEvent {
     Error(String),
 }
 
-fn build_tools(enable_web_search: bool) -> Vec<serde_json::Value> {
-    let mut tools = vec![json!({
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Execute a shell command on the user's machine. The user will be asked to approve each command before it runs.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "The shell command to execute."
-                    }
-                },
-                "required": ["command"]
+fn build_tools(enable_bash: bool, enable_web_search: bool) -> Option<Vec<serde_json::Value>> {
+    let mut tools = Vec::new();
+
+    if enable_bash {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Execute a shell command on the user's machine. The user will be asked to approve each command before it runs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "The shell command to execute."
+                        }
+                    },
+                    "required": ["command"]
+                }
             }
-        }
-    })];
+        }));
+    }
 
     if enable_web_search {
         tools.push(json!({
@@ -170,7 +174,11 @@ fn build_tools(enable_web_search: bool) -> Vec<serde_json::Value> {
         }));
     }
 
-    tools
+    if tools.is_empty() {
+        None
+    } else {
+        Some(tools)
+    }
 }
 
 /// Validate a Wolkyen API key via GET /v1/pluto/health without running a model request.
@@ -183,13 +191,8 @@ pub async fn validate_api_key(client: reqwest::Client, api_key: String) -> Resul
         return Err("Invalid API key format.".to_string());
     }
 
-    let endpoint = std::env::var("WOLKYEN_HEALTH_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| HEALTH_ENDPOINT.to_string());
-
     let resp = client
-        .get(&endpoint)
+        .get(HEALTH_ENDPOINT)
         .bearer_auth(trimmed)
         .send()
         .await
@@ -217,13 +220,8 @@ pub async fn validate_fly_key(client: reqwest::Client, fly_key: String) -> Resul
         return Err("Invalid Fly API key format.".to_string());
     }
 
-    let endpoint = std::env::var("WOLKYEN_FLY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| FLY_ENDPOINT.to_string());
-
     let resp = client
-        .post(&endpoint)
+        .post(FLY_ENDPOINT)
         .bearer_auth(trimmed)
         .json(&json!({}))
         .send()
@@ -245,13 +243,8 @@ pub async fn fly_search(
     fly_key: String,
     query: String,
 ) -> Result<String, String> {
-    let endpoint = std::env::var("WOLKYEN_FLY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| FLY_ENDPOINT.to_string());
-
     let resp = client
-        .post(&endpoint)
+        .post(FLY_ENDPOINT)
         .bearer_auth(&fly_key)
         .json(&json!({
             "query": query,
@@ -312,6 +305,7 @@ pub fn stream_chat(
     client: reqwest::Client,
     api_key: String,
     messages: Vec<ApiMessage>,
+    enable_bash: bool,
     enable_web_search: bool,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::JoinHandle<()> {
@@ -320,16 +314,11 @@ pub fn stream_chat(
             model: MODEL_ID,
             messages,
             stream: true,
-            tools: Some(build_tools(enable_web_search)),
+            tools: build_tools(enable_bash, enable_web_search),
         };
 
-        let endpoint = std::env::var("WOLKYEN_API_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| API_ENDPOINT.to_string());
-
         let resp = match client
-            .post(&endpoint)
+            .post(API_ENDPOINT)
             .bearer_auth(&api_key)
             .header("Accept", "text/event-stream")
             .json(&body)

@@ -6,6 +6,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, ChatItem, Screen};
 use crate::markdown;
+use crate::tools;
 
 const ASCII_TITLE: &[&str] = &[
     "██████╗ ██╗     ██╗   ██╗████████╗ ██████╗ ",
@@ -39,12 +40,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             area,
             "Optional: get a Fly API key at https://wolkyen.com/fly-api for web search, or press Enter to skip.",
         ),
+        Screen::PlutoKey => draw_key_prompt(
+            frame,
+            app,
+            area,
+            "Enter a Wolkyen API key from https://wolkyen.com/wolkyen-api (Esc to cancel).",
+        ),
         Screen::FlyKey => draw_key_prompt(
             frame,
             app,
             area,
             "Get a Fly API key at https://wolkyen.com/fly-api and paste it below (Esc to cancel).",
         ),
+        Screen::Settings => draw_settings(frame, app, area),
         Screen::Chat => draw_chat(frame, app, area),
     }
 }
@@ -153,11 +161,191 @@ fn draw_key_prompt(frame: &mut Frame, app: &App, area: Rect, intro: &str) {
     }
 }
 
+fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 4 {
+        "••••".to_string()
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••{tail}")
+    }
+}
+
+fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
+    let no_color = app.no_color;
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let title_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let active_prefix_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+    };
+    let active_label_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+    };
+    let label_style = Style::default();
+    let muted_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let on_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Green)
+    };
+    let off_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let val_style = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+    let notice_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
+
+    let rule = "─".repeat(inner_w as usize);
+
+    let pluto_val = if app.api_key.is_empty() {
+        ("not set".to_string(), off_style)
+    } else {
+        (format!("set ({})", mask_key(&app.api_key)), val_style)
+    };
+
+    let fly_val = match &app.fly_api_key {
+        Some(k) => (format!("set ({})", mask_key(k)), val_style),
+        None => ("not set".to_string(), off_style),
+    };
+
+    let search_val = if app.fly_api_key.is_none() {
+        ("off (needs Fly key)".to_string(), off_style)
+    } else if app.web_search_enabled {
+        ("on".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
+
+    let search_limit_val = (
+        format!("< {} / turn >", app.web_search_max_per_turn),
+        val_style,
+    );
+
+    let bash_val = if app.bash_enabled {
+        ("on".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
+
+    let timeout_str = match app.bash_timeout_secs {
+        None => "infinite".to_string(),
+        Some(s) => tools::format_duration(s),
+    };
+    let bash_timeout_val = (format!("< {timeout_str} >"), val_style);
+
+    let rows: [(&str, (String, Style)); 6] = [
+        ("Wolkyen API key", pluto_val),
+        ("Fly API key", fly_val),
+        ("Web search", search_val),
+        ("Web search limit", search_limit_val),
+        ("Bash tool", bash_val),
+        ("Bash timeout", bash_timeout_val),
+    ];
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("Settings", title_style)));
+    lines.push(Line::from(Span::styled(rule.clone(), bar_style)));
+    lines.push(Line::default());
+
+    for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
+        if idx == 2 || idx == 4 {
+            lines.push(Line::default());
+        }
+        let selected = idx == app.settings_index;
+        let prefix = if selected {
+            Span::styled("> ", active_prefix_style)
+        } else {
+            Span::raw("  ")
+        };
+        let lstyle = if selected {
+            active_label_style
+        } else {
+            label_style
+        };
+        let padded_label = format!("{label:<22}");
+        lines.push(Line::from(vec![
+            prefix,
+            Span::styled(padded_label, lstyle),
+            Span::styled(val, vstyle),
+        ]));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(rule, bar_style)));
+
+    if let Some(notice) = &app.settings_notice {
+        lines.push(Line::from(Span::styled(notice.clone(), notice_style)));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "↑/↓ select · ←/→ or Enter change · Backspace clear · Esc save & close",
+            muted_style,
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner_x,
+            y: area.y,
+            width: inner_w,
+            height: area.height,
+        },
+    );
+}
+
 fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
+    if app.approval_view_full && app.pending_approval.is_some() {
+        draw_full_command_viewer(frame, app, area);
+        return;
+    }
+
     let no_color = app.no_color;
     let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).max(4);
     let inner_x = area.x + pad_x;
+
+    let slash_matches = app.filtered_slash_commands();
+    let slash_h: u16 = if slash_matches.is_empty() {
+        0
+    } else {
+        // 1 thin top rule + visible command rows (capped so small screens never overflow)
+        let max_rows = (area.height as usize).saturating_sub(8).min(slash_matches.len());
+        if max_rows > 0 {
+            (max_rows as u16) + 1
+        } else {
+            0
+        }
+    };
 
     // Determine bottom box height: either bash approval prompt or auto-extending input
     let approval_lines = app.pending_approval.as_ref().map(|pb| {
@@ -166,8 +354,9 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         for raw in pb.command.split('\n') {
             wrapped_cmd.extend(markdown::wrap_plain_text(raw, cmd_w));
         }
+        let is_truncated = wrapped_cmd.len() > 4;
         let cmd_rows = wrapped_cmd.len().max(1).min(4);
-        (wrapped_cmd, cmd_rows)
+        (wrapped_cmd, cmd_rows, is_truncated)
     });
 
     let input_content_w = (inner_w as usize).saturating_sub(2).max(1);
@@ -175,8 +364,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let max_input_lines = ((area.height as usize) * 40 / 100).max(1);
     let visible_input_lines = wrapped.lines.len().min(max_input_lines).max(1);
 
-    let bottom_box_h: u16 = if let Some((_, cmd_rows)) = &approval_lines {
-        // top bar + cmd_rows + 1 prompt line + bottom bar
+    let bottom_box_h: u16 = if let Some((_, cmd_rows, _)) = &approval_lines {
         (*cmd_rows as u16) + 3
     } else {
         (visible_input_lines as u16) + 2
@@ -187,6 +375,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
+            Constraint::Length(slash_h),
             Constraint::Length(bottom_box_h),
             Constraint::Length(footer_h),
         ])
@@ -198,17 +387,23 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         width: inner_w,
         height: chunks[0].height,
     };
-    let input_area = Rect {
+    let slash_area = Rect {
         x: inner_x,
         y: chunks[1].y,
         width: inner_w,
         height: chunks[1].height,
     };
-    let footer_area = Rect {
+    let input_area = Rect {
         x: inner_x,
         y: chunks[2].y,
         width: inner_w,
         height: chunks[2].height,
+    };
+    let footer_area = Rect {
+        x: inner_x,
+        y: chunks[3].y,
+        width: inner_w,
+        height: chunks[3].height,
     };
 
     // Build scrollable chat lines (non-sticky ASCII title at the very top)
@@ -317,7 +512,6 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let chat_paragraph = Paragraph::new(lines).scroll((scroll_top as u16, 0));
     frame.render_widget(chat_paragraph, chat_area);
 
-    // Draw bottom box: either bash approval prompt OR minimalistic auto-extending input
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
@@ -325,6 +519,58 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let rule = "─".repeat(inner_w as usize);
 
+    // Draw `/` command palette cleanly above the input box when active
+    if slash_h > 0 {
+        let sel_prefix = if no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+        };
+        let sel_cmd = if no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+        };
+        let cmd_style = Style::default();
+        let desc_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+
+        let visible_rows = (slash_h as usize).saturating_sub(1);
+        let sel = app.slash_selected.min(slash_matches.len().saturating_sub(1));
+        let start = if sel >= visible_rows {
+            sel + 1 - visible_rows
+        } else {
+            0
+        };
+
+        let mut slash_lines: Vec<Line<'static>> = Vec::with_capacity(slash_h as usize);
+        slash_lines.push(Line::from(Span::styled(rule.clone(), bar_style)));
+        for (offset, item) in slash_matches
+            .iter()
+            .skip(start)
+            .take(visible_rows)
+            .enumerate()
+        {
+            let is_sel = start + offset == sel;
+            let prefix = if is_sel {
+                Span::styled("> ", sel_prefix)
+            } else {
+                Span::raw("  ")
+            };
+            let cname = format!("{:<13}", item.cmd);
+            slash_lines.push(Line::from(vec![
+                prefix,
+                Span::styled(cname, if is_sel { sel_cmd } else { cmd_style }),
+                Span::styled(item.desc, desc_style),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(slash_lines), slash_area);
+    }
+
+    // Draw bottom box: either bash approval prompt OR minimalistic auto-extending input
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(rule.clone(), bar_style))),
         Rect {
@@ -335,7 +581,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         },
     );
 
-    if let Some((wrapped_cmd, cmd_rows)) = approval_lines {
+    if let Some((wrapped_cmd, cmd_rows, is_truncated)) = approval_lines {
         let label_style = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
@@ -351,8 +597,13 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             Style::default().fg(Color::Red)
         };
+        let hint_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
 
-        let cmd_render: Vec<Line> = wrapped_cmd
+        let mut cmd_render: Vec<Line> = wrapped_cmd
             .into_iter()
             .take(cmd_rows)
             .enumerate()
@@ -366,6 +617,12 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect();
 
+        if is_truncated {
+            if let Some(last) = cmd_render.last_mut() {
+                last.spans.push(Span::styled(" …", hint_style));
+            }
+        }
+
         frame.render_widget(
             Paragraph::new(cmd_render),
             Rect {
@@ -376,12 +633,18 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
             },
         );
 
+        let mut actions = vec![
+            Span::styled("[y] allow", allow_style),
+            Span::raw("   "),
+            Span::styled("[n] deny", deny_style),
+        ];
+        if is_truncated {
+            actions.push(Span::raw("   "));
+            actions.push(Span::styled("press v to view full command", hint_style));
+        }
+
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("[y] allow", allow_style),
-                Span::raw("   "),
-                Span::styled("[n] deny", deny_style),
-            ])),
+            Paragraph::new(Line::from(actions)),
             Rect {
                 x: input_area.x,
                 y: input_area.y + 1 + (cmd_rows as u16),
@@ -467,5 +730,112 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(tps_text, tps_style))),
         footer_area,
+    );
+}
+
+fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
+    let Some(pb) = &app.pending_approval else {
+        return;
+    };
+    let no_color = app.no_color;
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let title_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let allow_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+    };
+    let deny_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::Red)
+    };
+    let muted_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let rule = "─".repeat(inner_w as usize);
+
+    // Header
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::default(),
+            Line::from(Span::styled("Full Command", title_style)),
+            Line::from(Span::styled(rule.clone(), bar_style)),
+        ]),
+        Rect {
+            x: inner_x,
+            y: chunks[0].y,
+            width: inner_w,
+            height: chunks[0].height,
+        },
+    );
+
+    // Scrollable full wrapped command
+    let mut cmd_lines: Vec<Line<'static>> = Vec::new();
+    for raw in pb.command.split('\n') {
+        for seg in markdown::wrap_plain_text(raw, inner_w as usize) {
+            cmd_lines.push(Line::from(seg));
+        }
+    }
+
+    let vp_h = chunks[1].height as usize;
+    let max_scroll = cmd_lines.len().saturating_sub(vp_h);
+    app.approval_max_scroll = max_scroll;
+    if app.approval_scroll > max_scroll {
+        app.approval_scroll = max_scroll;
+    }
+
+    frame.render_widget(
+        Paragraph::new(cmd_lines).scroll((app.approval_scroll as u16, 0)),
+        Rect {
+            x: inner_x,
+            y: chunks[1].y,
+            width: inner_w,
+            height: chunks[1].height,
+        },
+    );
+
+    // Footer with actions & scroll controls
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(rule, bar_style)),
+            Line::from(vec![
+                Span::styled("[y] allow", allow_style),
+                Span::raw("   "),
+                Span::styled("[n] deny", deny_style),
+                Span::raw("   "),
+                Span::styled("↑/↓ scroll · v/Esc back", muted_style),
+            ]),
+        ]),
+        Rect {
+            x: inner_x,
+            y: chunks[2].y,
+            width: inner_w,
+            height: chunks[2].height,
+        },
     );
 }

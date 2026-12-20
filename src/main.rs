@@ -144,12 +144,13 @@ async fn run_loop(
 fn handle_terminal_event(app: &mut App, ev: Event) {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => match app.screen {
-            Screen::Onboarding => handle_key_prompt(app, key, KeyTarget::Pluto),
+            Screen::Onboarding | Screen::PlutoKey => handle_key_prompt(app, key, KeyTarget::Pluto),
             Screen::OnboardingFly | Screen::FlyKey => handle_key_prompt(app, key, KeyTarget::Fly),
+            Screen::Settings => handle_settings_key(app, key),
             Screen::Chat => handle_chat_key(app, key),
         },
         Event::Paste(text) => match app.screen {
-            Screen::Onboarding | Screen::OnboardingFly | Screen::FlyKey => {
+            Screen::Onboarding | Screen::OnboardingFly | Screen::PlutoKey | Screen::FlyKey => {
                 if !app.key_checking {
                     let single = text.replace(['\r', '\n'], "");
                     app.key_input.insert_str(&single);
@@ -159,12 +160,26 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
             Screen::Chat => {
                 if app.pending_approval.is_none() {
                     app.input.insert_str(&text);
+                    app.clamp_slash_selection();
                 }
             }
+            Screen::Settings => {}
         },
         Event::Mouse(mouse) if app.screen == Screen::Chat => match mouse.kind {
-            MouseEventKind::ScrollUp => app.scroll_up(3),
-            MouseEventKind::ScrollDown => app.scroll_down(3),
+            MouseEventKind::ScrollUp => {
+                if app.approval_view_full {
+                    app.approval_scroll_up(3);
+                } else {
+                    app.scroll_up(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if app.approval_view_full {
+                    app.approval_scroll_down(3);
+                } else {
+                    app.scroll_down(3);
+                }
+            }
             _ => {}
         },
         _ => {}
@@ -174,11 +189,7 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
 fn handle_key_prompt(app: &mut App, key: KeyEvent, target: KeyTarget) {
     match (key.code, key.modifiers) {
         (KeyCode::Esc, _) => {
-            if target == KeyTarget::Fly {
-                app.cancel_fly_key_prompt();
-            } else {
-                app.should_quit = true;
-            }
+            app.cancel_key_prompt();
             return;
         }
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
@@ -219,23 +230,78 @@ fn handle_key_prompt(app: &mut App, key: KeyEvent, target: KeyTarget) {
     }
 }
 
+fn handle_settings_key(app: &mut App, key: KeyEvent) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+            app.close_settings_and_save();
+        }
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            app.close_settings_and_save();
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => app.settings_move_up(),
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => app.settings_move_down(),
+        (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => app.settings_adjust(-1),
+        (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => app.settings_adjust(1),
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => app.settings_activate(),
+        (KeyCode::Backspace, _) | (KeyCode::Delete, _) => app.settings_clear_selected(),
+        _ => {}
+    }
+}
+
 fn handle_chat_key(app: &mut App, key: KeyEvent) {
-    // When a bash command is awaiting user approval, handle y/n/Enter/Esc/scroll
     if app.pending_approval.is_some() {
         match (key.code, key.modifiers) {
-            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-            | (KeyCode::Enter, _) => app.approve_bash(),
-            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-            | (KeyCode::Esc, _) => app.deny_bash(),
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.approve_bash()
+            }
+            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.deny_bash()
+            }
+            (KeyCode::Char('v' | 'V'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.toggle_approval_full()
+            }
+            (KeyCode::Esc, _) => {
+                if app.approval_view_full {
+                    app.toggle_approval_full();
+                } else {
+                    app.deny_bash();
+                }
+            }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => app.deny_bash(),
-            (KeyCode::Up, _) => app.scroll_up(1),
-            (KeyCode::Down, _) => app.scroll_down(1),
-            (KeyCode::PageUp, _) => app.scroll_up(10),
-            (KeyCode::PageDown, _) => app.scroll_down(10),
+            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                if app.approval_view_full {
+                    app.approval_scroll_up(1);
+                } else {
+                    app.scroll_up(1);
+                }
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                if app.approval_view_full {
+                    app.approval_scroll_down(1);
+                } else {
+                    app.scroll_down(1);
+                }
+            }
+            (KeyCode::PageUp, _) => {
+                if app.approval_view_full {
+                    app.approval_scroll_up(10);
+                } else {
+                    app.scroll_up(10);
+                }
+            }
+            (KeyCode::PageDown, _) => {
+                if app.approval_view_full {
+                    app.approval_scroll_down(10);
+                } else {
+                    app.scroll_down(10);
+                }
+            }
             _ => {}
         }
         return;
     }
+
+    let slash_open = !app.filtered_slash_commands().is_empty();
 
     match (key.code, key.modifiers) {
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
@@ -248,7 +314,19 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Esc, _) => {
             if app.is_busy() {
                 app.cancel_active();
+            } else if slash_open {
+                app.input.clear();
+                app.slash_selected = 0;
             }
+        }
+        (KeyCode::Tab, _) if slash_open => {
+            app.slash_autocomplete();
+        }
+        (KeyCode::Up, _) if slash_open => {
+            app.slash_move_up();
+        }
+        (KeyCode::Down, _) if slash_open => {
+            app.slash_move_down();
         }
         (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
             if !app.is_busy() {
@@ -259,21 +337,31 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
             if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>
         {
             app.input.insert_newline();
+            app.clamp_slash_selection();
         }
         (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
             app.input.insert_newline();
+            app.clamp_slash_selection();
         }
         (KeyCode::Enter, _) => {
             app.submit_message();
         }
         (KeyCode::Backspace, KeyModifiers::ALT) | (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
             app.input.delete_word_back();
+            app.clamp_slash_selection();
         }
         (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
             app.input.clear();
+            app.slash_selected = 0;
         }
-        (KeyCode::Backspace, _) => app.input.backspace(),
-        (KeyCode::Delete, _) => app.input.delete(),
+        (KeyCode::Backspace, _) => {
+            app.input.backspace();
+            app.clamp_slash_selection();
+        }
+        (KeyCode::Delete, _) => {
+            app.input.delete();
+            app.clamp_slash_selection();
+        }
         (KeyCode::Left, _) => app.input.move_left(),
         (KeyCode::Right, _) => app.input.move_right(),
         (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => app.input.move_home(),
@@ -292,6 +380,7 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         (KeyCode::PageDown, _) => app.scroll_down(10),
         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
             app.input.insert_char(c);
+            app.clamp_slash_selection();
         }
         _ => {}
     }

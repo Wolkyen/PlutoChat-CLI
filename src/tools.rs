@@ -1,10 +1,11 @@
+use std::time::Duration;
 use tokio::process::Command;
 
 const MAX_OUTPUT_CHARS: usize = 8000;
 
-/// Execute a shell command with no arbitrary timeout (user can cancel anytime with Esc / Ctrl+C).
-/// `kill_on_drop(true)` ensures cancelling the task terminates the child process cleanly.
-pub async fn run_bash(command: String) -> String {
+/// Execute a shell command. `timeout_secs == None` means infinite (no timeout).
+/// `kill_on_drop(true)` ensures cancelling via Esc/Ctrl+C or timeout terminates the child process.
+pub async fn run_bash(command: String, timeout_secs: Option<u64>) -> String {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("powershell");
@@ -21,7 +22,15 @@ pub async fn run_bash(command: String) -> String {
 
     cmd.kill_on_drop(true);
 
-    match cmd.output().await {
+    let output_res = match timeout_secs {
+        Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
+            Ok(res) => res,
+            Err(_) => return format!("command timed out after {}", format_duration(secs)),
+        },
+        None => cmd.output().await,
+    };
+
+    match output_res {
         Ok(output) => {
             let code = output.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -39,6 +48,16 @@ pub async fn run_bash(command: String) -> String {
             truncate_chars(&result, MAX_OUTPUT_CHARS)
         }
         Err(e) => format!("failed to execute command: {e}"),
+    }
+}
+
+pub fn format_duration(secs: u64) -> String {
+    if secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 

@@ -31,7 +31,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame,
             app,
             area,
-            "Get a Pluto 1.8 API key at https://wolkyen.com/wolkyen-api and paste it below.",
+            "Get a Wolkyen API key at https://wolkyen.com/wolkyen-api and paste it below.",
         ),
         Screen::OnboardingFly => draw_key_prompt(
             frame,

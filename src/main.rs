@@ -47,7 +47,7 @@ async fn main() -> io::Result<()> {
                 println!(
                     "plutochat {} — Minimalist TUI for Wolkyen Pluto 1.8\n\n\
                      USAGE:\n  pluto [OPTIONS]\n  plutochat [OPTIONS]\n  plutocli [OPTIONS]\n\n\
-                     OPTIONS:\n  --reset-key    Re-enter your Wolkyen Pluto 1.8 API key\n  -v, --version  Print version\n  -h, --help     Print help",
+                     OPTIONS:\n  --reset-key    Re-enter your Wolkyen API key\n  -v, --version  Print version\n  -h, --help     Print help",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

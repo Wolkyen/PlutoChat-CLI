@@ -196,20 +196,9 @@ pub async fn validate_api_key(client: reqwest::Client, api_key: String) -> Resul
         .map_err(|e| format!("Network error: {e}"))?;
 
     match resp.status().as_u16() {
-        200..=299 => {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(model) = val.get("model").and_then(|m| m.as_str()) {
-                    if !model.is_empty() && model != MODEL_ID {
-                        return Err(format!(
-                            "This key is scoped for {model}, not {MODEL_ID}."
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        }
+        200..=299 => Ok(()),
         401 => Err("Invalid API key (401).".to_string()),
-        403 => Err("This key is not allowed for Pluto 1.8 (403).".to_string()),
+        403 => Err("API key forbidden (403).".to_string()),
         402 => Err("Account balance exhausted (402).".to_string()),
         429 => Err("Rate limit exceeded (429) — wait a moment and try again.".to_string()),
         502 => Err("Wolkyen AI Server is temporarily offline (502).".to_string()),
@@ -369,7 +358,7 @@ pub fn stream_chat(
             let detail = match code {
                 401 => "invalid or missing API key (401) — use /key to update".to_string(),
                 402 => "balance exhausted (402)".to_string(),
-                403 => "API key is not scoped for pluto-1.8 (403) — use /key to update".to_string(),
+                403 => "API key forbidden (403) — use /key to update".to_string(),
                 429 => "rate limit exceeded (15 RPM) — wait a moment and retry".to_string(),
                 502 => "Wolkyen backend temporarily offline (502)".to_string(),
                 _ => {

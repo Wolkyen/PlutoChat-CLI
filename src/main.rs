@@ -1,0 +1,301 @@
+mod api;
+mod app;
+mod config;
+mod input;
+mod markdown;
+mod tools;
+mod ui;
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
+};
+use futures_util::StreamExt;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::app::{App, KeyTarget, Screen};
+use crate::config::Config;
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(
+        stdout,
+        EndSynchronizedUpdate,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+    let _ = stdout.flush();
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    let mut reset_key = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "plutochat {} — Minimalist TUI for Wolkyen Pluto 1.8\n\n\
+                     USAGE:\n  pluto [OPTIONS]\n  plutochat [OPTIONS]\n  plutocli [OPTIONS]\n\n\
+                     OPTIONS:\n  --reset-key    Re-enter your Wolkyen Pluto 1.8 API key\n  -v, --version  Print version\n  -h, --help     Print help",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            "-v" | "--version" => {
+                println!("plutochat {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--reset-key" => reset_key = true,
+            _ => {}
+        }
+    }
+
+    let existing = if reset_key { None } else { Config::load() };
+    let mut app = App::new(existing);
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
+
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let res = run_loop(&mut terminal, &mut app).await;
+
+    restore_terminal();
+    res
+}
+
+async fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> io::Result<()> {
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        terminal.draw(|f| ui::draw(f, app))?;
+        execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
+
+        if app.should_quit {
+            break;
+        }
+
+        tokio::select! {
+            maybe_ev = events.next() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => handle_terminal_event(app, ev),
+                    Some(Err(_)) | None => break,
+                }
+            }
+            maybe_stream = app.stream_rx.recv() => {
+                if let Some(ev) = maybe_stream {
+                    app.handle_stream_event(ev);
+                    while let Ok(next_ev) = app.stream_rx.try_recv() {
+                        app.handle_stream_event(next_ev);
+                    }
+                }
+            }
+            maybe_key = app.key_check_rx.recv() => {
+                if let Some((target, key, res)) = maybe_key {
+                    app.handle_key_check_result(target, key, res);
+                }
+            }
+            maybe_tool = app.tool_rx.recv() => {
+                if let Some((id, output)) = maybe_tool {
+                    app.handle_tool_result(id, output);
+                }
+            }
+            _ = tick.tick() => {
+                app.on_tick();
+            }
+        }
+    }
+
+    app.cancel_active();
+    Ok(())
+}
+
+fn handle_terminal_event(app: &mut App, ev: Event) {
+    match ev {
+        Event::Key(key) if key.kind == KeyEventKind::Press => match app.screen {
+            Screen::Onboarding => handle_key_prompt(app, key, KeyTarget::Pluto),
+            Screen::OnboardingFly | Screen::FlyKey => handle_key_prompt(app, key, KeyTarget::Fly),
+            Screen::Chat => handle_chat_key(app, key),
+        },
+        Event::Paste(text) => match app.screen {
+            Screen::Onboarding | Screen::OnboardingFly | Screen::FlyKey => {
+                if !app.key_checking {
+                    let single = text.replace(['\r', '\n'], "");
+                    app.key_input.insert_str(&single);
+                    app.key_error = None;
+                }
+            }
+            Screen::Chat => {
+                if app.pending_approval.is_none() {
+                    app.input.insert_str(&text);
+                }
+            }
+        },
+        Event::Mouse(mouse) if app.screen == Screen::Chat => match mouse.kind {
+            MouseEventKind::ScrollUp => app.scroll_up(3),
+            MouseEventKind::ScrollDown => app.scroll_down(3),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn handle_key_prompt(app: &mut App, key: KeyEvent, target: KeyTarget) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => {
+            if target == KeyTarget::Fly {
+                app.key_input.clear();
+                app.key_error = None;
+                app.key_checking = false;
+                app.screen = Screen::Chat;
+            } else {
+                app.should_quit = true;
+            }
+            return;
+        }
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            app.should_quit = true;
+            return;
+        }
+        _ => {}
+    }
+
+    if app.key_checking {
+        return;
+    }
+
+    match (key.code, key.modifiers) {
+        (KeyCode::Enter, _) => app.submit_api_key(target),
+        (KeyCode::Tab, _) => app.show_key = !app.show_key,
+        (KeyCode::Backspace, _) => {
+            app.key_input.backspace();
+            app.key_error = None;
+        }
+        (KeyCode::Delete, _) => {
+            app.key_input.delete();
+            app.key_error = None;
+        }
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+            app.key_input.clear();
+            app.key_error = None;
+        }
+        (KeyCode::Left, _) => app.key_input.move_left(),
+        (KeyCode::Right, _) => app.key_input.move_right(),
+        (KeyCode::Home, _) => app.key_input.move_home(),
+        (KeyCode::End, _) => app.key_input.move_end(),
+        (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            app.key_input.insert_char(c);
+            app.key_error = None;
+        }
+        _ => {}
+    }
+}
+
+fn handle_chat_key(app: &mut App, key: KeyEvent) {
+    // When a bash command is awaiting user approval, handle y/n/Enter/Esc/scroll
+    if app.pending_approval.is_some() {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Enter, _) => app.approve_bash(),
+            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Esc, _) => app.deny_bash(),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => app.deny_bash(),
+            (KeyCode::Up, _) => app.scroll_up(1),
+            (KeyCode::Down, _) => app.scroll_down(1),
+            (KeyCode::PageUp, _) => app.scroll_up(10),
+            (KeyCode::PageDown, _) => app.scroll_down(10),
+            _ => {}
+        }
+        return;
+    }
+
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            if app.is_busy() {
+                app.cancel_active();
+            } else {
+                app.should_quit = true;
+            }
+        }
+        (KeyCode::Esc, _) => {
+            if app.is_busy() {
+                app.cancel_active();
+            }
+        }
+        (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+            if !app.is_busy() {
+                app.clear_chat();
+            }
+        }
+        (KeyCode::Enter, m)
+            if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>
+        {
+            app.input.insert_newline();
+        }
+        (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+            app.input.insert_newline();
+        }
+        (KeyCode::Enter, _) => {
+            app.submit_message();
+        }
+        (KeyCode::Backspace, KeyModifiers::ALT) | (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+            app.input.delete_word_back();
+        }
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+            app.input.clear();
+        }
+        (KeyCode::Backspace, _) => app.input.backspace(),
+        (KeyCode::Delete, _) => app.input.delete(),
+        (KeyCode::Left, _) => app.input.move_left(),
+        (KeyCode::Right, _) => app.input.move_right(),
+        (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => app.input.move_home(),
+        (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => app.input.move_end(),
+        (KeyCode::Up, _) => {
+            if !app.input.move_up() {
+                app.scroll_up(1);
+            }
+        }
+        (KeyCode::Down, _) => {
+            if !app.input.move_down() {
+                app.scroll_down(1);
+            }
+        }
+        (KeyCode::PageUp, _) => app.scroll_up(10),
+        (KeyCode::PageDown, _) => app.scroll_down(10),
+        (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            app.input.insert_char(c);
+        }
+        _ => {}
+    }
+}

@@ -149,6 +149,14 @@ impl App {
         }
     }
 
+    pub fn cancel_fly_key_prompt(&mut self) {
+        self.key_input.clear();
+        self.key_error = None;
+        self.key_checking = false;
+        self.from_initial_onboarding = false;
+        self.screen = Screen::Chat;
+    }
+
     pub fn clear_chat(&mut self) {
         self.messages.clear();
         self.api_history.clear();

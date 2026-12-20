@@ -8,7 +8,7 @@ Single native Rust binary (~2.3 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
 - **Streaming Pluto 1.8 chat:** Markdown formatting, hidden reasoning shown as a live `thinking... Xs` timer, and a real-time `tok/s` readout.
 - **Controlled `bash` tool:** Pluto 1.8 can request shell commands, and every command waits for your explicit `y` / `n` approval before running (unlimited commands per turn, no timeout, `Esc` / `Ctrl+C` cancels cleanly).
-- **Optional Fly web search:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup or with `/fly` to give Pluto 1.8 live web search (up to 2 searches per turn, automatic `fly-1.8-lite` fallback on `502`).
+- **Optional Fly web search:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup or with `/fly` to give Pluto 1.8 live web search powered by `fly-1.8-lite` (up to 2 searches per turn).
 
 ## Setup
 

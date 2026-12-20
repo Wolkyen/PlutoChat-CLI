@@ -175,10 +175,7 @@ fn handle_key_prompt(app: &mut App, key: KeyEvent, target: KeyTarget) {
     match (key.code, key.modifiers) {
         (KeyCode::Esc, _) => {
             if target == KeyTarget::Fly {
-                app.key_input.clear();
-                app.key_error = None;
-                app.key_checking = false;
-                app.screen = Screen::Chat;
+                app.cancel_fly_key_prompt();
             } else {
                 app.should_quit = true;
             }

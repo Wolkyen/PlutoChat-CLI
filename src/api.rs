@@ -239,7 +239,7 @@ pub async fn validate_fly_key(client: reqwest::Client, fly_key: String) -> Resul
     }
 }
 
-/// Query Wolkyen Fly (`POST /v1/answer`) with automatic fallback to `fly-1.8-lite` on 502.
+/// Query Wolkyen Fly (`POST /v1/answer`) using `fly-1.8-lite`.
 pub async fn fly_search(
     client: reqwest::Client,
     fly_key: String,
@@ -250,27 +250,18 @@ pub async fn fly_search(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| FLY_ENDPOINT.to_string());
 
-    let mut model = "fly-1.8";
-    let resp = loop {
-        let r = client
-            .post(&endpoint)
-            .bearer_auth(&fly_key)
-            .json(&json!({
-                "query": query,
-                "model": model,
-                "length": "middle",
-                "filter": true
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("Fly search network error: {e}"))?;
-
-        if r.status().as_u16() == 502 && model == "fly-1.8" {
-            model = "fly-1.8-lite";
-            continue;
-        }
-        break r;
-    };
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(&fly_key)
+        .json(&json!({
+            "query": query,
+            "model": "fly-1.8-lite",
+            "length": "middle",
+            "filter": true
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Fly search network error: {e}"))?;
 
     let status = resp.status().as_u16();
     if !(200..=299).contains(&status) {

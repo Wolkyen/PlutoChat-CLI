@@ -95,21 +95,23 @@ fn draw_key_prompt(frame: &mut Frame, app: &App, area: Rect, intro: &str) {
     } else {
         "•".repeat(raw.chars().count())
     };
-    let max_field = area.width.saturating_sub(2) as usize;
-    let char_count = display_text.chars().count();
-    let visible: String = if char_count > max_field {
-        display_text
-            .chars()
-            .skip(char_count - max_field)
-            .collect()
+    let max_field = area.width.saturating_sub(2).max(1) as usize;
+    let cursor_idx = app.key_input.cursor_char_index();
+    let scroll_x = if cursor_idx >= max_field {
+        cursor_idx + 1 - max_field
     } else {
-        display_text
+        0
     };
+    let visible: String = display_text
+        .chars()
+        .skip(scroll_x)
+        .take(max_field)
+        .collect();
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("> ", prompt_style),
-            Span::raw(visible.clone()),
+            Span::raw(visible),
         ])),
         Rect {
             x: area.x,
@@ -120,7 +122,8 @@ fn draw_key_prompt(frame: &mut Frame, app: &App, area: Rect, intro: &str) {
     );
 
     if !app.key_checking {
-        let cursor_x = area.x + 2 + (visible.chars().count() as u16).min(area.width.saturating_sub(3));
+        let cursor_vis = cursor_idx.saturating_sub(scroll_x);
+        let cursor_x = area.x + 2 + (cursor_vis as u16).min(area.width.saturating_sub(3));
         frame.set_cursor_position(Position::new(cursor_x, y_input));
     }
 

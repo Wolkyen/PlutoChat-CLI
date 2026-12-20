@@ -21,6 +21,10 @@ impl TextInput {
         &self.text
     }
 
+    pub fn cursor_char_index(&self) -> usize {
+        self.text[..self.cursor].chars().count()
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;

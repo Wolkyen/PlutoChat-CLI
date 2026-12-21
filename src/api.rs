@@ -318,13 +318,13 @@ pub async fn fly_search(
     fly_query(client, fly_key, query, "fly-1.8-lite").await
 }
 
-/// Query Wolkyen Fly (`POST /v1/answer`) using `fly-1.8` (non-lite) for `/fly answer`.
+/// Query Wolkyen Fly (`POST /v1/answer`) using `fly-1.8-lite` for `/fly answer`.
 pub async fn fly_answer(
     client: reqwest::Client,
     fly_key: String,
     query: String,
 ) -> Result<String, String> {
-    fly_query(client, fly_key, query, "fly-1.8").await
+    fly_query(client, fly_key, query, "fly-1.8-lite").await
 }
 
 async fn fly_query(

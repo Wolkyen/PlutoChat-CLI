@@ -57,7 +57,7 @@ pub struct SlashCommand {
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/model", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/models", desc: "Switch AI model", needs_arg: false },
-    SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 directly (ephemeral)", needs_arg: true },
+    SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 Lite directly (ephemeral)", needs_arg: true },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
     SlashCommand { cmd: "/key", desc: "Update Wolkyen API key", needs_arg: false },
@@ -733,7 +733,7 @@ impl App {
             return;
         }
 
-        // `/fly answer "prompt"` or `/fly answer prompt` (uses fly-1.8 non-lite; NOT added to api_history!)
+        // `/fly answer "prompt"` or `/fly answer prompt` (uses fly-1.8-lite; NOT added to api_history!)
         if let Some(rest) = strip_prefix_ci(trimmed, "/fly answer") {
             let prompt = unquote(rest.trim());
             if prompt.is_empty() {
@@ -754,7 +754,7 @@ impl App {
             // Displayed in chat, intentionally NOT added to `self.api_history`
             self.messages.push(ChatItem::User(prompt.clone()));
             self.messages
-                .push(ChatItem::ToolNote("fly 1.8 (not in AI memory)".to_string()));
+                .push(ChatItem::ToolNote("fly 1.8 lite (not in AI memory)".to_string()));
             self.tool_status = Some("searching...".to_string());
             self.scroll_from_bottom = 0;
 

@@ -38,16 +38,6 @@ pub const MODELS: &[ModelSpec] = &[
             "neptune3",
         ],
     },
-    ModelSpec {
-        id: "pluto-1.8-lite",
-        display: "Pluto 1.8 Lite",
-        aliases: &["pluto 1.8 lite", "pluto-1.8-lite", "lite", "1.8-lite"],
-    },
-    ModelSpec {
-        id: "minicom1",
-        display: "M1",
-        aliases: &["m1", "minico m1", "minicom1", "minico-m1"],
-    },
 ];
 
 pub fn resolve_model(input: &str) -> Option<&'static ModelSpec> {

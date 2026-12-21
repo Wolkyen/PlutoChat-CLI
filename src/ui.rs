@@ -239,6 +239,11 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         None => ("not set".to_string(), off_style),
     };
 
+    let effort_val = (
+        format!("< {} >", app.reasoning_effort.display()),
+        val_style,
+    );
+
     let search_val = if app.fly_api_key.is_none() {
         ("off (needs Fly key)".to_string(), off_style)
     } else if app.web_search_enabled {
@@ -270,9 +275,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     };
     let bash_timeout_val = (format!("< {timeout_str} >"), val_style);
 
-    let rows: [(&str, (String, Style)); 7] = [
+    let rows: [(&str, (String, Style)); 8] = [
         ("Wolkyen API key", pluto_val),
         ("Fly API key", fly_val),
+        ("Reasoning effort", effort_val),
         ("Web search", search_val),
         ("Web search limit", search_limit_val),
         ("Web fetch tool", fetch_val),
@@ -287,7 +293,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::default());
 
     for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
-        if idx == 2 || idx == 5 {
+        if idx == 2 || idx == 3 || idx == 6 {
             lines.push(Line::default());
         }
         let selected = idx == app.settings_index;
@@ -817,11 +823,21 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 
-    // Minimal 1-line footer: active model on the bottom-left, live real-time tok/s beside it to the right
+    // Minimal 1-line footer: active model + effort on the bottom-left, live real-time tok/s beside it to the right
     let model_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::LightBlue)
+    };
+    let effort_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+    let sep_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
     };
     let tps_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
@@ -831,10 +847,13 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let model_label = app.model_display();
+    let effort_label = app.reasoning_effort.display();
     let tps_text = format!("{:.1} tok/s", app.current_tps);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(model_label, model_style),
+            Span::styled(" · ", sep_style),
+            Span::styled(effort_label, effort_style),
             Span::raw("   "),
             Span::styled(tps_text, tps_style),
         ])),

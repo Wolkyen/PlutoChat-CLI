@@ -16,6 +16,49 @@ pub struct ModelSpec {
     pub aliases: &'static [&'static str],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Low,
+    High,
+}
+
+impl Default for ReasoningEffort {
+    fn default() -> Self {
+        Self::High
+    }
+}
+
+impl ReasoningEffort {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::High => "High",
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Low => Self::High,
+            Self::High => Self::Low,
+        }
+    }
+}
+
 pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: "pluto-1.8",
@@ -27,18 +70,18 @@ pub const MODELS: &[ModelSpec] = &[
         display: "M2",
         aliases: &["m2", "minico m2", "minicom2", "minico-m2"],
     },
-    ModelSpec {
-        id: "neptun3-two-pro",
-        display: "Neptun3 Two Pro",
-        aliases: &[
-            "neptun3 two pro",
-            "neptun3-two-pro",
-            "neptun3",
-            "neptune3 two pro",
-            "neptune3",
-        ],
-    },
 ];
+
+pub fn normalize_model(id: &str) -> String {
+    let trimmed = id.trim();
+    if let Some(spec) = MODELS.iter().find(|m| m.id == trimmed) {
+        spec.id.to_string()
+    } else if let Some(spec) = resolve_model(trimmed) {
+        spec.id.to_string()
+    } else {
+        "pluto-1.8".to_string()
+    }
+}
 
 pub fn resolve_model(input: &str) -> Option<&'static ModelSpec> {
     let needle = input.trim().to_lowercase();
@@ -126,6 +169,7 @@ struct ChatRequest {
     model: String,
     messages: Vec<ApiMessage>,
     stream: bool,
+    reasoning_effort: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<serde_json::Value>>,
 }
@@ -183,15 +227,21 @@ fn build_tools(
     enable_bash: bool,
     enable_web_search: bool,
     enable_web_fetch: bool,
+    auto_approve_bash: bool,
 ) -> Option<Vec<serde_json::Value>> {
     let mut tools = Vec::new();
 
     if enable_bash {
+        let bash_desc = if auto_approve_bash {
+            "Execute a shell command on the user's machine."
+        } else {
+            "Execute a shell command on the user's machine. The user will be asked to approve each command before it runs."
+        };
         tools.push(json!({
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Execute a shell command on the user's machine. The user will be asked to approve each command before it runs.",
+                "description": bash_desc,
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -395,10 +445,12 @@ pub fn stream_chat(
     client: reqwest::Client,
     api_key: String,
     model: String,
+    reasoning_effort: ReasoningEffort,
     messages: Vec<ApiMessage>,
     enable_bash: bool,
     enable_web_search: bool,
     enable_web_fetch: bool,
+    auto_approve_bash: bool,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -406,7 +458,13 @@ pub fn stream_chat(
             model,
             messages,
             stream: true,
-            tools: build_tools(enable_bash, enable_web_search, enable_web_fetch),
+            reasoning_effort: reasoning_effort.as_api_str(),
+            tools: build_tools(
+                enable_bash,
+                enable_web_search,
+                enable_web_fetch,
+                auto_approve_bash,
+            ),
         };
 
         let resp = match client

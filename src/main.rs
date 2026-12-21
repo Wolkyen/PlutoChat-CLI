@@ -3,8 +3,10 @@ mod app;
 mod config;
 mod input;
 mod markdown;
+mod oneshot;
 mod tools;
 mod ui;
+mod update;
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -40,14 +42,40 @@ fn restore_terminal() {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    update::cleanup_old_binary();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "update" => {
+                let force = args.iter().skip(1).any(|a| a == "--force" || a == "-f");
+                let code = update::run_update(force).await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+            "oneshot" => {
+                let prompt = args[1..].join(" ");
+                let code = oneshot::run_oneshot(prompt).await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     let mut reset_key = false;
-    for arg in std::env::args().skip(1) {
+    for arg in &args {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "plutochat {} — Minimalist TUI for Wolkyen Pluto 1.8\n\n\
-                     USAGE:\n  pluto [OPTIONS]\n  plutochat [OPTIONS]\n  plutocli [OPTIONS]\n\n\
-                     OPTIONS:\n  --reset-key    Re-enter your Wolkyen API key\n  -v, --version  Print version\n  -h, --help     Print help",
+                    "plutochat {} — Minimalist TUI for Wolkyen API\n\n\
+                     USAGE:\n  pluto [OPTIONS | COMMAND]\n  plutochat [OPTIONS | COMMAND]\n  plutocli [OPTIONS | COMMAND]\n\n\
+                     COMMANDS:\n  update               Check for updates and update in-place\n  oneshot \"<prompt>\"   Run headlessly with auto-approved bash and print final answer\n\n\
+                     OPTIONS:\n  --reset-key          Re-enter your Wolkyen API key\n  -v, --version        Print version\n  -h, --help           Print help",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

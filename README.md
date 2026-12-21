@@ -1,13 +1,15 @@
 # PlutoChat CLI
 
-Terminal client for the **Wolkyen API** (`Pluto 1.8`, `Minico M2`, `Neptun3 Two Pro`, and more), made by [Wolkyen](https://wolkyen.com).
+Terminal client for the **Wolkyen API** (`Pluto 1.8`, `Minico M2`), made by [Wolkyen](https://wolkyen.com).
 
 Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
 ## Features
 
-- **Multi-model switching over one Wolkyen key:** Switch models anytime with `/model Pluto 1.8` (default), `/model M2` (Minico M2), `/model Neptun3`, or run `/model` for an interactive picker. Active model and real-time `tok/s` are shown at the bottom-left.
+- **Multi-model switching & reasoning effort:** Switch between `Pluto 1.8` (default) and `Minico M2` anytime with `/model Pluto 1.8`, `/model M2`, or `/model` for an interactive picker. Control reasoning depth with `/effort low` or `/effort high` (default: `High`). Active model, effort, and real-time `tok/s` are shown at the bottom-left.
 - **Controlled `bash` tool:** Every requested shell command waits for strict `y` / `n` approval (`v` opens a scrollable full-command viewer when truncated). Uses `bash` on Linux/macOS and PowerShell automatically on Windows, with on/off toggle and configurable timeout (default: infinite) in `/settings`.
+- **Headless one-shot mode (`pluto oneshot "<prompt>"`):** Runs your task in the background with auto-approved bash (requires bash enabled in `/settings` and explicit `y`/`n` confirmation before starting), then prints only the model's final answer and exits.
+- **Built-in self-updater (`pluto update`):** Automatically detects your OS & architecture (`linux-x86_64`, `linux-i686`, `linux-arm64`, `linux-armv7`, `macos-arm64`, `windows-x86_64`), shows disk space needed, asks `y`/`n`, streams with a live progress bar, and updates in-place while keeping your settings and encrypted API keys.
 - **Built-in `web_fetch` tool:** Fetches clean plain text from any public URL (capped at 2,000 characters, stripping HTML, scripts, images, videos, and other non-text elements). Works without a Fly API key and can be toggled in `/settings`.
 - **Optional Fly web search & `/fly answer`:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup, via `/fly`, or in `/settings` to enable the `web_search` tool (powered by `fly-1.8-lite`, configurable per-turn limit, default 2) and `/fly answer "prompt"` (direct `fly-1.8-lite` answer printed in chat without entering AI memory).
 
@@ -35,6 +37,8 @@ The installer checks for Rust (installing it if needed), compiles the release bi
 - `plutochat`
 - `plutocli`
 
+Prebuilt binaries for Linux (`x86_64`, `i686`, `arm64`, `armv7`), macOS (Apple Silicon), and Windows (`x86_64`) are also available on [GitHub Releases](https://github.com/Wolkyen/PlutoChat-CLI/releases).
+
 ## First-Launch Setup & API Keys
 
 Run `pluto`:
@@ -48,7 +52,19 @@ Keys are encrypted on-device and stored locally at:
 
 API docs: [Wolkyen API](https://wolkyen.com/docs/wolkyen-api) · [Fly API](https://wolkyen.com/docs/fly-api)
 
-## Controls & Commands
+## CLI Commands
+
+All subcommands work identically with `pluto`, `plutochat`, and `plutocli`:
+
+| Command | Action |
+|---|---|
+| `pluto` | Launch the interactive TUI |
+| `pluto update` | Check GitHub Releases, show space needed, confirm `y`/`n`, and update in-place |
+| `pluto oneshot "<prompt>"` | Headless mode with auto-approved bash (requires bash ON + `y`/`n` confirmation) |
+| `pluto --reset-key` | Re-enter your Wolkyen API key |
+| `pluto --version` / `--help` | Print version or help |
+
+## TUI Controls & Slash Commands
 
 Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab` complete, `Enter` run, `Esc` dismiss).
 
@@ -63,10 +79,11 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 | `Ctrl+C` | Cancel active stream/tool, or quit |
 | `Ctrl+L` or `/clear` | Clear conversation |
 | `/model` or `/models` | Open model picker (supports `Tab` completion after `/model `) |
-| `/model Pluto 1.8` / `/model M2` / `/model Neptun3` | Switch active model directly |
+| `/model Pluto 1.8` / `/model M2` | Switch active model directly |
+| `/effort` / `/effort low` / `/effort high` | Toggle or set reasoning effort (`Low` / `High`, default `High`) |
 | `/fly answer "prompt"` | Direct Fly 1.8 Lite answer (ephemeral, not in AI memory) |
 | `/settings` | Open interactive settings menu (`Esc` saves & closes) |
-| `/key` or `pluto --reset-key` | Update Wolkyen API key |
+| `/key` | Update Wolkyen API key |
 | `/fly` or `/fly <key>` | Add or update optional Fly API key |
 | `/fly clear` | Remove Fly API key |
 | `/quit` or `/exit` | Quit |

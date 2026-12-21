@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::api::{self, ApiMessage, MODELS, StreamEvent, ToolCall};
+use crate::api::{self, ApiMessage, MODELS, ReasoningEffort, StreamEvent, ToolCall};
 use crate::config::Config;
 use crate::input::TextInput;
 use crate::tools;
@@ -57,6 +57,7 @@ pub struct SlashCommand {
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/model", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/models", desc: "Switch AI model", needs_arg: false },
+    SlashCommand { cmd: "/effort", desc: "Set reasoning effort (low / high)", needs_arg: false },
     SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 Lite directly (ephemeral)", needs_arg: true },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
@@ -67,7 +68,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/exit", desc: "Exit PlutoChat", needs_arg: false },
 ];
 
-pub const SETTINGS_COUNT: usize = 7;
+pub const SETTINGS_COUNT: usize = 8;
 
 const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     None,
@@ -85,6 +86,7 @@ pub struct App {
     pub api_key: String,
     pub fly_api_key: Option<String>,
     pub model: String,
+    pub reasoning_effort: ReasoningEffort,
     pub bash_enabled: bool,
     pub bash_timeout_secs: Option<u64>,
     pub web_search_enabled: bool,
@@ -174,6 +176,7 @@ impl App {
             api_key: cfg.api_key,
             fly_api_key: cfg.fly_api_key,
             model: cfg.model,
+            reasoning_effort: cfg.reasoning_effort,
             bash_enabled: cfg.bash_enabled,
             bash_timeout_secs: cfg.bash_timeout_secs,
             web_search_enabled: cfg.web_search_enabled,
@@ -239,6 +242,7 @@ impl App {
             api_key: self.api_key.clone(),
             fly_api_key: self.fly_api_key.clone(),
             model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort,
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
             web_search_enabled: self.web_search_enabled,
@@ -298,6 +302,26 @@ impl App {
                 .collect();
         }
 
+        // Dynamic effort completions for `/effort <prefix>` (only low / high)
+        if let Some(rest) = strip_prefix_ci(text, "/effort ") {
+            let q = rest.trim().to_lowercase();
+            let options = [
+                ("low", "Low", "Faster responses with lighter reasoning"),
+                ("high", "High", "Deeper reasoning (default)"),
+            ];
+            return options
+                .into_iter()
+                .filter(|(id, disp, _)| {
+                    q.is_empty() || id.starts_with(&q) || disp.to_lowercase().starts_with(&q)
+                })
+                .map(|(id, _, desc)| SlashSuggestion {
+                    cmd: format!("/effort {id}"),
+                    desc: desc.to_string(),
+                    needs_arg: false,
+                })
+                .collect();
+        }
+
         let needle = text.to_lowercase();
         SLASH_COMMANDS
             .iter()
@@ -347,8 +371,8 @@ impl App {
         let mut completed = item.cmd.clone();
         if item.needs_arg {
             completed.push(' ');
-        } else if completed == "/model" || completed == "/models" {
-            // Add trailing space on Tab so model completions appear immediately
+        } else if completed == "/model" || completed == "/models" || completed == "/effort" {
+            // Add trailing space on Tab so argument completions appear immediately
             completed.push(' ');
         }
         self.input.clear();
@@ -388,8 +412,21 @@ impl App {
     fn select_model(&mut self, id: &str, display: &str) {
         self.model = id.to_string();
         let _ = self.save_config();
-        self.messages
-            .push(ChatItem::ToolNote(format!("model: {display}")));
+        self.messages.push(ChatItem::ToolNote(format!(
+            "model: {display} ({})",
+            self.reasoning_effort.display()
+        )));
+        self.scroll_from_bottom = 0;
+    }
+
+    fn set_effort(&mut self, effort: ReasoningEffort) {
+        self.reasoning_effort = effort;
+        let _ = self.save_config();
+        self.messages.push(ChatItem::ToolNote(format!(
+            "effort: {} ({})",
+            effort.display(),
+            self.model_display()
+        )));
         self.scroll_from_bottom = 0;
     }
 
@@ -439,6 +476,9 @@ impl App {
                 self.screen = Screen::FlyKey;
             }
             2 => {
+                self.reasoning_effort = self.reasoning_effort.toggled();
+            }
+            3 => {
                 if self.fly_api_key.is_none() {
                     self.key_input.clear();
                     self.key_error = None;
@@ -449,10 +489,10 @@ impl App {
                     self.web_search_enabled = !self.web_search_enabled;
                 }
             }
-            3 => self.settings_adjust(1),
-            4 => self.web_fetch_enabled = !self.web_fetch_enabled,
-            5 => self.bash_enabled = !self.bash_enabled,
-            6 => self.settings_adjust(1),
+            4 => self.settings_adjust(1),
+            5 => self.web_fetch_enabled = !self.web_fetch_enabled,
+            6 => self.bash_enabled = !self.bash_enabled,
+            7 => self.settings_adjust(1),
             _ => {}
         }
     }
@@ -461,24 +501,27 @@ impl App {
         self.settings_notice = None;
         match self.settings_index {
             2 => {
+                self.reasoning_effort = self.reasoning_effort.toggled();
+            }
+            3 => {
                 if self.fly_api_key.is_some() {
                     self.web_search_enabled = !self.web_search_enabled;
                 } else {
                     self.settings_notice = Some("Set a Fly API key first".to_string());
                 }
             }
-            3 => {
+            4 => {
                 let cur = self.web_search_max_per_turn as i32;
                 let next = (cur + dir).clamp(1, 10);
                 self.web_search_max_per_turn = next as u8;
             }
-            4 => {
+            5 => {
                 self.web_fetch_enabled = !self.web_fetch_enabled;
             }
-            5 => {
+            6 => {
                 self.bash_enabled = !self.bash_enabled;
             }
-            6 => {
+            7 => {
                 let idx = BASH_TIMEOUT_PRESETS
                     .iter()
                     .position(|&v| v == self.bash_timeout_secs)
@@ -498,7 +541,10 @@ impl App {
                 self.fly_api_key = None;
                 self.settings_notice = Some("Fly API key cleared".to_string());
             }
-            6 => {
+            2 => {
+                self.reasoning_effort = ReasoningEffort::High;
+            }
+            7 => {
                 self.bash_timeout_secs = None;
             }
             _ => {}
@@ -690,6 +736,10 @@ impl App {
                 self.open_models();
                 return;
             }
+            "/effort" => {
+                self.set_effort(self.reasoning_effort.toggled());
+                return;
+            }
             "/key" => {
                 self.key_input.clear();
                 self.key_error = None;
@@ -726,7 +776,21 @@ impl App {
                 self.select_model(spec.id, spec.display);
             } else {
                 self.messages.push(ChatItem::Error(format!(
-                    "Unknown model '{arg}'. Try: Pluto 1.8, M2, Neptun3"
+                    "Unknown model '{arg}'. Try: Pluto 1.8, M2"
+                )));
+                self.scroll_from_bottom = 0;
+            }
+            return;
+        }
+
+        // `/effort <low|high>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/effort ") {
+            let arg = rest.trim();
+            if let Some(effort) = ReasoningEffort::parse(arg) {
+                self.set_effort(effort);
+            } else {
+                self.messages.push(ChatItem::Error(format!(
+                    "Unknown effort '{arg}'. Use: /effort low or /effort high"
                 )));
                 self.scroll_from_bottom = 0;
             }
@@ -826,10 +890,12 @@ impl App {
             self.http.clone(),
             self.api_key.clone(),
             self.model.clone(),
+            self.reasoning_effort,
             self.api_history.clone(),
             self.bash_enabled,
             self.effective_web_search(),
             self.web_fetch_enabled,
+            false,
             self.stream_tx.clone(),
         );
         self.active_task = Some(handle);

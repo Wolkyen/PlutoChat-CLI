@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach binaries to (e.g. v0.1.5)"
+        description: "Existing release tag to build and attach binaries to (e.g. v0.1.6)"
         required: true
-        default: "v0.1.5"
+        default: "v0.1.6"
 
 permissions:
   contents: write
@@ -22,30 +22,34 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset_suffix: linux-x86_64
+            bin_ext: ""
             apt_pkg: ""
             linker: ""
             cc: ""
             ar: ""
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: i686-unknown-linux-gnu
             asset_suffix: linux-i686
+            bin_ext: ""
             apt_pkg: gcc-i686-linux-gnu
             linker: i686-linux-gnu-gcc
             cc: i686-linux-gnu-gcc
             ar: i686-linux-gnu-ar
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             asset_suffix: linux-arm64
+            bin_ext: ""
             apt_pkg: gcc-aarch64-linux-gnu
             linker: aarch64-linux-gnu-gcc
             cc: aarch64-linux-gnu-gcc
             ar: aarch64-linux-gnu-ar
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: armv7-unknown-linux-gnueabihf
             asset_suffix: linux-armv7
+            bin_ext: ""
             apt_pkg: gcc-arm-linux-gnueabihf
             linker: arm-linux-gnueabihf-gcc
             cc: arm-linux-gnueabihf-gcc
@@ -53,6 +57,15 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_suffix: macos-arm64
+            bin_ext: ""
+            apt_pkg: ""
+            linker: ""
+            cc: ""
+            ar: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_suffix: windows-x86_64.exe
+            bin_ext: ".exe"
             apt_pkg: ""
             linker: ""
             cc: ""
@@ -81,6 +94,7 @@ jobs:
           sudo apt-get install -y ${{ matrix.apt_pkg }}
 
       - name: Install Rust target
+        shell: bash
         run: |
           rustup update stable --no-self-update
           rustup target add ${{ matrix.target }}
@@ -104,15 +118,16 @@ jobs:
           fi
           cargo build --release --target "$TARGET"
 
+          BIN="target/$TARGET/release/plutochat${{ matrix.bin_ext }}"
           OUT="plutochat-${{ steps.tag.outputs.name }}-${{ matrix.asset_suffix }}"
-          cp "target/$TARGET/release/plutochat" "$OUT"
+          cp "$BIN" "$OUT"
           if [ "${{ matrix.os }}" = "macos-latest" ]; then
             codesign --force --sign - "$OUT"
           fi
-          file "$OUT"
           ls -lh "$OUT"
 
       - name: Upload binary to GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

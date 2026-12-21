@@ -9,6 +9,8 @@ use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+use crate::api::{self, ReasoningEffort};
+
 const ENC_PREFIX: &str = "enc:v1:";
 
 fn default_true() -> bool {
@@ -28,6 +30,7 @@ pub struct Config {
     pub api_key: String,
     pub fly_api_key: Option<String>,
     pub model: String,
+    pub reasoning_effort: ReasoningEffort,
     pub bash_enabled: bool,
     /// `None` means infinite (no timeout).
     pub bash_timeout_secs: Option<u64>,
@@ -42,6 +45,7 @@ impl Default for Config {
             api_key: String::new(),
             fly_api_key: None,
             model: default_model(),
+            reasoning_effort: ReasoningEffort::High,
             bash_enabled: true,
             bash_timeout_secs: None,
             web_search_enabled: true,
@@ -67,6 +71,8 @@ struct StoredConfig {
     fly_api_key: Option<String>,
     #[serde(default = "default_model")]
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     bash_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,14 +124,21 @@ impl Config {
             None
         };
 
+        let normalized_model = api::normalize_model(&stored.model);
+        if normalized_model != stored.model {
+            needs_migration = true;
+        }
+        let reasoning_effort = stored
+            .reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse)
+            .unwrap_or_default();
+
         let cfg = Self {
             api_key,
             fly_api_key,
-            model: if stored.model.trim().is_empty() {
-                default_model()
-            } else {
-                stored.model
-            },
+            model: normalized_model,
+            reasoning_effort,
             bash_enabled: stored.bash_enabled,
             bash_timeout_secs: stored.bash_timeout_secs,
             web_search_enabled: stored.web_search_enabled,
@@ -163,11 +176,8 @@ impl Config {
             api_key: None,
             fly_api_key_enc,
             fly_api_key: None,
-            model: if self.model.trim().is_empty() {
-                default_model()
-            } else {
-                self.model.clone()
-            },
+            model: api::normalize_model(&self.model),
+            reasoning_effort: Some(self.reasoning_effort.as_api_str().to_string()),
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
             web_search_enabled: self.web_search_enabled,

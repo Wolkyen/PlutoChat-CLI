@@ -1,0 +1,120 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach binaries to (e.g. v0.1.5)"
+        required: true
+        default: "v0.1.5"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset_suffix }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-x86_64
+            apt_pkg: ""
+            linker: ""
+            cc: ""
+            ar: ""
+          - os: ubuntu-latest
+            target: i686-unknown-linux-gnu
+            asset_suffix: linux-i686
+            apt_pkg: gcc-i686-linux-gnu
+            linker: i686-linux-gnu-gcc
+            cc: i686-linux-gnu-gcc
+            ar: i686-linux-gnu-ar
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            asset_suffix: linux-arm64
+            apt_pkg: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            cc: aarch64-linux-gnu-gcc
+            ar: aarch64-linux-gnu-ar
+          - os: ubuntu-latest
+            target: armv7-unknown-linux-gnueabihf
+            asset_suffix: linux-armv7
+            apt_pkg: gcc-arm-linux-gnueabihf
+            linker: arm-linux-gnueabihf-gcc
+            cc: arm-linux-gnueabihf-gcc
+            ar: arm-linux-gnueabihf-ar
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_suffix: macos-arm64
+            apt_pkg: ""
+            linker: ""
+            cc: ""
+            ar: ""
+
+    steps:
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+
+      - name: Install cross-compiler (Linux)
+        if: matrix.apt_pkg != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ${{ matrix.apt_pkg }}
+
+      - name: Install Rust target
+        run: |
+          rustup update stable --no-self-update
+          rustup target add ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          TARGET="${{ matrix.target }}"
+          ENV_TARGET="$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')"
+          CC_TARGET="$(echo "$TARGET" | tr '-' '_')"
+          if [ -n "${{ matrix.linker }}" ]; then
+            export "CARGO_TARGET_${ENV_TARGET}_LINKER=${{ matrix.linker }}"
+          fi
+          if [ -n "${{ matrix.cc }}" ]; then
+            export "CC_${CC_TARGET}=${{ matrix.cc }}"
+          fi
+          if [ -n "${{ matrix.ar }}" ]; then
+            export "AR_${CC_TARGET}=${{ matrix.ar }}"
+          fi
+          cargo build --release --target "$TARGET"
+
+          OUT="plutochat-${{ steps.tag.outputs.name }}-${{ matrix.asset_suffix }}"
+          cp "target/$TARGET/release/plutochat" "$OUT"
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            codesign --force --sign - "$OUT"
+          fi
+          file "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload binary to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OUT="plutochat-${{ steps.tag.outputs.name }}-${{ matrix.asset_suffix }}"
+          gh release upload "${{ steps.tag.outputs.name }}" "$OUT" --repo "${{ github.repository }}" --clobber

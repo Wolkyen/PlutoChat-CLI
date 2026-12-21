@@ -63,8 +63,8 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 | `Esc` | Cancel active stream or running tool |
 | `Ctrl+C` | Cancel active stream/tool, or quit |
 | `Ctrl+L` or `/clear` | Clear conversation |
-| `/models` | Open model picker |
-| `/models Pluto 1.8` / `/models M2` / `/models Neptun3 Two Pro` | Switch active model directly |
+| `/model` or `/models` | Open model picker (supports `Tab` completion after `/model `) |
+| `/model Pluto 1.8` / `/model M2` / `/model Neptun3` | Switch active model directly |
 | `/fly answer "prompt"` | Direct Fly 1.8 answer (ephemeral, not in AI memory) |
 | `/settings` | Open interactive settings menu (`Esc` saves & closes) |
 | `/key` or `pluto --reset-key` | Update Wolkyen API key |

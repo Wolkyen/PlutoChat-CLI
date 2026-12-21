@@ -659,11 +659,11 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Span::raw("  ")
             };
-            let cname = format!("{:<24}", item.cmd);
+            let cname = format!("{:<26}", item.cmd);
             slash_lines.push(Line::from(vec![
                 prefix,
                 Span::styled(cname, if is_sel { sel_cmd } else { cmd_style }),
-                Span::styled(item.desc, desc_style),
+                Span::styled(item.desc.clone(), desc_style),
             ]));
         }
         frame.render_widget(Paragraph::new(slash_lines), slash_area);

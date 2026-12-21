@@ -40,6 +40,13 @@ pub enum KeyTarget {
     Fly,
 }
 
+#[derive(Debug, Clone)]
+pub struct SlashSuggestion {
+    pub cmd: String,
+    pub desc: String,
+    pub needs_arg: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SlashCommand {
     pub cmd: &'static str,
@@ -48,10 +55,8 @@ pub struct SlashCommand {
 }
 
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand { cmd: "/model", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/models", desc: "Switch AI model", needs_arg: false },
-    SlashCommand { cmd: "/models Pluto 1.8", desc: "Use Pluto 1.8 (default)", needs_arg: false },
-    SlashCommand { cmd: "/models M2", desc: "Use Minico M2", needs_arg: false },
-    SlashCommand { cmd: "/models Neptun3 Two Pro", desc: "Use Neptun3 Two Pro", needs_arg: false },
     SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 directly (ephemeral)", needs_arg: true },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
@@ -257,7 +262,7 @@ impl App {
         api::model_display_name(&self.model)
     }
 
-    pub fn filtered_slash_commands(&self) -> Vec<&'static SlashCommand> {
+    pub fn filtered_slash_commands(&self) -> Vec<SlashSuggestion> {
         if self.screen != Screen::Chat || self.pending_approval.is_some() || self.is_busy() {
             return Vec::new();
         }
@@ -265,10 +270,43 @@ impl App {
         if !text.starts_with('/') || text.contains('\n') {
             return Vec::new();
         }
+
+        // Dynamic model completions for `/model <prefix>` and `/models <prefix>`
+        let model_prefix = if let Some(rest) = strip_prefix_ci(text, "/models ") {
+            Some(("/models ", rest))
+        } else if let Some(rest) = strip_prefix_ci(text, "/model ") {
+            Some(("/model ", rest))
+        } else {
+            None
+        };
+
+        if let Some((prefix, rest)) = model_prefix {
+            let q = rest.trim().to_lowercase();
+            return MODELS
+                .iter()
+                .filter(|m| {
+                    q.is_empty()
+                        || m.display.to_lowercase().starts_with(&q)
+                        || m.id.starts_with(&q)
+                        || m.aliases.iter().any(|a| a.starts_with(&q))
+                })
+                .map(|m| SlashSuggestion {
+                    cmd: format!("{prefix}{}", m.display),
+                    desc: format!("Use {} ({})", m.display, m.id),
+                    needs_arg: false,
+                })
+                .collect();
+        }
+
         let needle = text.to_lowercase();
         SLASH_COMMANDS
             .iter()
             .filter(|c| c.cmd.to_lowercase().starts_with(&needle))
+            .map(|c| SlashSuggestion {
+                cmd: c.cmd.to_string(),
+                desc: c.desc.to_string(),
+                needs_arg: c.needs_arg,
+            })
             .collect()
     }
 
@@ -303,14 +341,19 @@ impl App {
 
     pub fn slash_autocomplete(&mut self) -> bool {
         let matches = self.filtered_slash_commands();
-        let Some(cmd) = matches.get(self.slash_selected) else {
+        let Some(item) = matches.get(self.slash_selected) else {
             return false;
         };
-        self.input.clear();
-        self.input.insert_str(cmd.cmd);
-        if cmd.needs_arg {
-            self.input.insert_char(' ');
+        let mut completed = item.cmd.clone();
+        if item.needs_arg {
+            completed.push(' ');
+        } else if completed == "/model" || completed == "/models" {
+            // Add trailing space on Tab so model completions appear immediately
+            completed.push(' ');
         }
+        self.input.clear();
+        self.input.insert_str(&completed);
+        self.slash_selected = 0;
         self.clamp_slash_selection();
         true
     }
@@ -602,13 +645,14 @@ impl App {
         let raw = if !matches.is_empty() {
             if let Some(sel) = matches.get(self.slash_selected) {
                 if sel.needs_arg {
+                    let cmd = sel.cmd.clone();
                     self.input.clear();
-                    self.input.insert_str(sel.cmd);
+                    self.input.insert_str(&cmd);
                     self.input.insert_char(' ');
                     self.clamp_slash_selection();
                     return;
                 }
-                let cmd = sel.cmd.to_string();
+                let cmd = sel.cmd.clone();
                 self.input.clear();
                 self.slash_selected = 0;
                 cmd
@@ -642,7 +686,7 @@ impl App {
                 self.open_settings();
                 return;
             }
-            "/models" => {
+            "/model" | "/models" => {
                 self.open_models();
                 return;
             }
@@ -673,14 +717,16 @@ impl App {
             _ => {}
         }
 
-        // `/models <name>`
-        if let Some(rest) = strip_prefix_ci(trimmed, "/models ") {
+        // `/model <name>` or `/models <name>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/models ")
+            .or_else(|| strip_prefix_ci(trimmed, "/model "))
+        {
             let arg = rest.trim();
             if let Some(spec) = api::resolve_model(arg) {
                 self.select_model(spec.id, spec.display);
             } else {
                 self.messages.push(ChatItem::Error(format!(
-                    "Unknown model '{arg}'. Try: Pluto 1.8, M2, Neptun3 Two Pro"
+                    "Unknown model '{arg}'. Try: Pluto 1.8, M2, Neptun3"
                 )));
                 self.scroll_from_bottom = 0;
             }

@@ -6,8 +6,7 @@ Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
 ## Features
 
-- **Multi-model switching over one Wolkyen key:** Switch models anytime with `/models Pluto 1.8` (default), `/models M2` (Minico M2), `/models Neptun3 Two Pro`, or run `/models` for an interactive picker. Active model and real-time `tok/s` are shown at the bottom-left.
-- **Streaming chat & TUI:** Markdown formatting, hidden reasoning shown as a live `thinking... Xs` timer, live `/` command menu, and an interactive `/settings` menu.
+- **Multi-model switching over one Wolkyen key:** Switch models anytime with `/model Pluto 1.8` (default), `/model M2` (Minico M2), `/model Neptun3`, or run `/model` for an interactive picker. Active model and real-time `tok/s` are shown at the bottom-left.
 - **Controlled `bash` tool:** Every requested shell command waits for strict `y` / `n` approval (`v` opens a scrollable full-command viewer when truncated). Uses `bash` on Linux/macOS and PowerShell automatically on Windows, with on/off toggle and configurable timeout (default: infinite) in `/settings`.
 - **Built-in `web_fetch` tool:** Fetches clean plain text from any public URL (capped at 2,000 characters, stripping HTML, scripts, images, videos, and other non-text elements). Works without a Fly API key and can be toggled in `/settings`.
 - **Optional Fly web search & `/fly answer`:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup, via `/fly`, or in `/settings` to enable the `web_search` tool (powered by `fly-1.8-lite`, configurable per-turn limit, default 2) and `/fly answer "prompt"` (direct `fly-1.8` answer printed in chat without entering AI memory).

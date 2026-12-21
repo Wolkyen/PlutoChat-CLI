@@ -1,6 +1,6 @@
 # PlutoChat CLI
 
-Terminal client for **Wolkyen** models (`Pluto 1.8`, `Minico M2`, `Neptun3 Two Pro`, and more), made by [Wolkyen](https://wolkyen.com).
+Terminal client for the **Wolkyen API** (`Pluto 1.8`, `Minico M2`, `Neptun3 Two Pro`, and more), made by [Wolkyen](https://wolkyen.com).
 
 Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
@@ -40,7 +40,7 @@ The installer checks for Rust (installing it if needed), compiles the release bi
 
 Run `pluto`:
 
-1. **Wolkyen API key (required):** Get an API key at [wolkyen.com/wolkyen-api](https://wolkyen.com/wolkyen-api) and paste it at the `>` prompt. One key works across all Wolkyen models and is verified via `GET /v1/pluto/health` (no tokens spent).
+1. **Wolkyen API key (required):** Get an API key at [wolkyen.com/wolkyen-api](https://wolkyen.com/wolkyen-api) and paste it at the `>` prompt. One key works across every model on the Wolkyen API and is verified via `GET /v1/pluto/health` (no tokens spent).
 2. **Fly API key (optional):** Get a key at [wolkyen.com/fly-api](https://wolkyen.com/fly-api) for live web search and `/fly answer`, or press `Enter` to skip and add it later in `/settings` or with `/fly`.
 
 Keys are encrypted on-device and stored locally at:

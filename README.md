@@ -1,14 +1,16 @@
 # PlutoChat CLI
 
-Terminal client for **Wolkyen Pluto 1.8** (`pluto-1.8`), made by [Wolkyen](https://wolkyen.com).
+Terminal client for **Wolkyen** models (`Pluto 1.8`, `Minico M2`, `Neptun3 Two Pro`, and more), made by [Wolkyen](https://wolkyen.com).
 
 Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
 ## Features
 
-- **Streaming Pluto 1.8 chat:** Markdown formatting, hidden reasoning shown as a live `thinking... Xs` timer, real-time `tok/s` readout, a live `/` command list, and an interactive `/settings` menu.
-- **Controlled `bash` tool:** Pluto 1.8 can request shell commands, and every command waits for strict `y` / `n` approval before running (`v` opens a scrollable full-command view when a command is truncated). Uses `bash` on Linux/macOS and PowerShell automatically on Windows, with on/off toggle and configurable timeout (default: infinite) in `/settings`.
-- **Optional Fly web search:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup, via `/fly`, or in `/settings` to give Pluto 1.8 live web search powered by `fly-1.8-lite` (toggleable with configurable per-turn limit, default 2).
+- **Multi-model switching over one Wolkyen key:** Switch models anytime with `/models Pluto 1.8` (default), `/models M2` (Minico M2), `/models Neptun3 Two Pro`, or run `/models` for an interactive picker. Active model and real-time `tok/s` are shown at the bottom-left.
+- **Streaming chat & TUI:** Markdown formatting, hidden reasoning shown as a live `thinking... Xs` timer, live `/` command menu, and an interactive `/settings` menu.
+- **Controlled `bash` tool:** Every requested shell command waits for strict `y` / `n` approval (`v` opens a scrollable full-command viewer when truncated). Uses `bash` on Linux/macOS and PowerShell automatically on Windows, with on/off toggle and configurable timeout (default: infinite) in `/settings`.
+- **Built-in `web_fetch` tool:** Fetches clean plain text from any public URL (capped at 2,000 characters, stripping HTML, scripts, images, videos, and other non-text elements). Works without a Fly API key and can be toggled in `/settings`.
+- **Optional Fly web search & `/fly answer`:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup, via `/fly`, or in `/settings` to enable the `web_search` tool (powered by `fly-1.8-lite`, configurable per-turn limit, default 2) and `/fly answer "prompt"` (direct `fly-1.8` answer printed in chat without entering AI memory).
 
 ## Setup
 
@@ -38,8 +40,8 @@ The installer checks for Rust (installing it if needed), compiles the release bi
 
 Run `pluto`:
 
-1. **Wolkyen API key (required):** Get an API key at [wolkyen.com/wolkyen-api](https://wolkyen.com/wolkyen-api) and paste it at the `>` prompt. It is verified via `GET /v1/pluto/health` (no tokens spent) before being saved.
-2. **Fly API key (optional):** Get a key at [wolkyen.com/fly-api](https://wolkyen.com/fly-api) for live web search, or press `Enter` to skip and add it later in `/settings` or with `/fly`.
+1. **Wolkyen API key (required):** Get an API key at [wolkyen.com/wolkyen-api](https://wolkyen.com/wolkyen-api) and paste it at the `>` prompt. One key works across all Wolkyen models and is verified via `GET /v1/pluto/health` (no tokens spent).
+2. **Fly API key (optional):** Get a key at [wolkyen.com/fly-api](https://wolkyen.com/fly-api) for live web search and `/fly answer`, or press `Enter` to skip and add it later in `/settings` or with `/fly`.
 
 Keys are encrypted on-device and stored locally at:
 - **Linux / macOS:** `~/.config/plutochat/config.json` (`0600`)
@@ -61,6 +63,9 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 | `Esc` | Cancel active stream or running tool |
 | `Ctrl+C` | Cancel active stream/tool, or quit |
 | `Ctrl+L` or `/clear` | Clear conversation |
+| `/models` | Open model picker |
+| `/models Pluto 1.8` / `/models M2` / `/models Neptun3 Two Pro` | Switch active model directly |
+| `/fly answer "prompt"` | Direct Fly 1.8 answer (ephemeral, not in AI memory) |
 | `/settings` | Open interactive settings menu (`Esc` saves & closes) |
 | `/key` or `pluto --reset-key` | Update Wolkyen API key |
 | `/fly` or `/fly <key>` | Add or update optional Fly API key |

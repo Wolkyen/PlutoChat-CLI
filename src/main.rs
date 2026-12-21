@@ -131,6 +131,11 @@ async fn run_loop(
                     app.handle_tool_result(id, output);
                 }
             }
+            maybe_fly = app.fly_answer_rx.recv() => {
+                if let Some(res) = maybe_fly {
+                    app.handle_fly_answer_result(res);
+                }
+            }
             _ = tick.tick() => {
                 app.on_tick();
             }
@@ -147,6 +152,7 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
             Screen::Onboarding | Screen::PlutoKey => handle_key_prompt(app, key, KeyTarget::Pluto),
             Screen::OnboardingFly | Screen::FlyKey => handle_key_prompt(app, key, KeyTarget::Fly),
             Screen::Settings => handle_settings_key(app, key),
+            Screen::Models => handle_models_key(app, key),
             Screen::Chat => handle_chat_key(app, key),
         },
         Event::Paste(text) => match app.screen {
@@ -163,7 +169,7 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
                     app.clamp_slash_selection();
                 }
             }
-            Screen::Settings => {}
+            Screen::Settings | Screen::Models => {}
         },
         Event::Mouse(mouse) if app.screen == Screen::Chat => match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -244,6 +250,21 @@ fn handle_settings_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => app.settings_adjust(1),
         (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => app.settings_activate(),
         (KeyCode::Backspace, _) | (KeyCode::Delete, _) => app.settings_clear_selected(),
+        _ => {}
+    }
+}
+
+fn handle_models_key(app: &mut App, key: KeyEvent) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+            app.screen = Screen::Chat;
+        }
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            app.screen = Screen::Chat;
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => app.models_move_up(),
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => app.models_move_down(),
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => app.models_confirm(),
         _ => {}
     }
 }

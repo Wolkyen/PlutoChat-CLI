@@ -8,7 +8,65 @@ use tokio::sync::mpsc;
 pub const API_ENDPOINT: &str = "https://wolkyen.com/v1/pluto/chat/completions";
 pub const HEALTH_ENDPOINT: &str = "https://wolkyen.com/v1/pluto/health";
 pub const FLY_ENDPOINT: &str = "https://wolkyen.com/v1/answer";
-pub const MODEL_ID: &str = "pluto-1.8";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub display: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+pub const MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: "pluto-1.8",
+        display: "Pluto 1.8",
+        aliases: &["pluto 1.8", "pluto-1.8", "pluto", "1.8"],
+    },
+    ModelSpec {
+        id: "minicom2",
+        display: "M2",
+        aliases: &["m2", "minico m2", "minicom2", "minico-m2"],
+    },
+    ModelSpec {
+        id: "neptun3-two-pro",
+        display: "Neptun3 Two Pro",
+        aliases: &[
+            "neptun3 two pro",
+            "neptun3-two-pro",
+            "neptun3",
+            "neptune3 two pro",
+            "neptune3",
+        ],
+    },
+    ModelSpec {
+        id: "pluto-1.8-lite",
+        display: "Pluto 1.8 Lite",
+        aliases: &["pluto 1.8 lite", "pluto-1.8-lite", "lite", "1.8-lite"],
+    },
+    ModelSpec {
+        id: "minicom1",
+        display: "M1",
+        aliases: &["m1", "minico m1", "minicom1", "minico-m1"],
+    },
+];
+
+pub fn resolve_model(input: &str) -> Option<&'static ModelSpec> {
+    let needle = input.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    MODELS
+        .iter()
+        .find(|m| m.id == needle || m.aliases.iter().any(|&a| a == needle))
+}
+
+pub fn model_display_name(id: &str) -> String {
+    MODELS
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.display.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -75,7 +133,7 @@ impl ApiMessage {
 
 #[derive(Debug, Serialize)]
 struct ChatRequest {
-    model: &'static str,
+    model: String,
     messages: Vec<ApiMessage>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,7 +189,11 @@ pub enum StreamEvent {
     Error(String),
 }
 
-fn build_tools(enable_bash: bool, enable_web_search: bool) -> Option<Vec<serde_json::Value>> {
+fn build_tools(
+    enable_bash: bool,
+    enable_web_search: bool,
+    enable_web_fetch: bool,
+) -> Option<Vec<serde_json::Value>> {
     let mut tools = Vec::new();
 
     if enable_bash {
@@ -169,6 +231,26 @@ fn build_tools(enable_bash: bool, enable_web_search: bool) -> Option<Vec<serde_j
                         }
                     },
                     "required": ["query"]
+                }
+            }
+        }));
+    }
+
+    if enable_web_fetch {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch clean plain-text content from a public HTTP/HTTPS URL (strips HTML, images, videos, scripts, and styles; capped at 2000 characters).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "The public HTTP/HTTPS URL to fetch."
+                        }
+                    },
+                    "required": ["url"]
                 }
             }
         }));
@@ -237,31 +319,49 @@ pub async fn validate_fly_key(client: reqwest::Client, fly_key: String) -> Resul
     }
 }
 
-/// Query Wolkyen Fly (`POST /v1/answer`) using `fly-1.8-lite`.
+/// Query Wolkyen Fly (`POST /v1/answer`) using `fly-1.8-lite` for the LLM `web_search` tool.
 pub async fn fly_search(
     client: reqwest::Client,
     fly_key: String,
     query: String,
+) -> Result<String, String> {
+    fly_query(client, fly_key, query, "fly-1.8-lite").await
+}
+
+/// Query Wolkyen Fly (`POST /v1/answer`) using `fly-1.8` (non-lite) for `/fly answer`.
+pub async fn fly_answer(
+    client: reqwest::Client,
+    fly_key: String,
+    query: String,
+) -> Result<String, String> {
+    fly_query(client, fly_key, query, "fly-1.8").await
+}
+
+async fn fly_query(
+    client: reqwest::Client,
+    fly_key: String,
+    query: String,
+    model: &str,
 ) -> Result<String, String> {
     let resp = client
         .post(FLY_ENDPOINT)
         .bearer_auth(&fly_key)
         .json(&json!({
             "query": query,
-            "model": "fly-1.8-lite",
+            "model": model,
             "length": "middle",
             "filter": true
         }))
         .send()
         .await
-        .map_err(|e| format!("Fly search network error: {e}"))?;
+        .map_err(|e| format!("Fly network error: {e}"))?;
 
     let status = resp.status().as_u16();
     if !(200..=299).contains(&status) {
         return Err(match status {
-            401 => "Invalid Fly API key (401) — run /fly to update".to_string(),
+            401 => "Invalid Fly API key (401) — run /fly or /settings to update".to_string(),
             402 => "Fly balance exhausted (402)".to_string(),
-            429 => "Fly rate limit exceeded (5 RPM)".to_string(),
+            429 => "Fly rate limit exceeded (20 RPM)".to_string(),
             502 => "Fly backend temporarily offline (502)".to_string(),
             _ => format!("Fly API error ({status})"),
         });
@@ -304,17 +404,19 @@ pub async fn fly_search(
 pub fn stream_chat(
     client: reqwest::Client,
     api_key: String,
+    model: String,
     messages: Vec<ApiMessage>,
     enable_bash: bool,
     enable_web_search: bool,
+    enable_web_fetch: bool,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let body = ChatRequest {
-            model: MODEL_ID,
+            model,
             messages,
             stream: true,
-            tools: build_tools(enable_bash, enable_web_search),
+            tools: build_tools(enable_bash, enable_web_search, enable_web_fetch),
         };
 
         let resp = match client
@@ -338,8 +440,8 @@ pub fn stream_chat(
             let detail = match code {
                 401 => "invalid or missing API key (401) — use /key to update".to_string(),
                 402 => "balance exhausted (402)".to_string(),
-                403 => "API key forbidden (403) — use /key to update".to_string(),
-                429 => "rate limit exceeded (15 RPM) — wait a moment and retry".to_string(),
+                403 => "model unavailable or API key forbidden (403)".to_string(),
+                429 => "rate limit exceeded (20 RPM) — wait a moment and retry".to_string(),
                 502 => "Wolkyen backend temporarily offline (502)".to_string(),
                 _ => {
                     let text = resp.text().await.unwrap_or_default();

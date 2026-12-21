@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::api::{self, ApiMessage, StreamEvent, ToolCall};
+use crate::api::{self, ApiMessage, MODELS, StreamEvent, ToolCall};
 use crate::config::Config;
 use crate::input::TextInput;
 use crate::tools;
@@ -16,6 +16,7 @@ pub enum Screen {
     PlutoKey,
     FlyKey,
     Settings,
+    Models,
     Chat,
 }
 
@@ -43,19 +44,25 @@ pub enum KeyTarget {
 pub struct SlashCommand {
     pub cmd: &'static str,
     pub desc: &'static str,
+    pub needs_arg: bool,
 }
 
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
-    SlashCommand { cmd: "/settings", desc: "Open settings" },
-    SlashCommand { cmd: "/clear", desc: "Clear conversation" },
-    SlashCommand { cmd: "/key", desc: "Update Wolkyen API key" },
-    SlashCommand { cmd: "/fly", desc: "Set Fly API key" },
-    SlashCommand { cmd: "/fly clear", desc: "Remove Fly API key" },
-    SlashCommand { cmd: "/quit", desc: "Exit PlutoChat" },
-    SlashCommand { cmd: "/exit", desc: "Exit PlutoChat" },
+    SlashCommand { cmd: "/models", desc: "Switch AI model", needs_arg: false },
+    SlashCommand { cmd: "/models Pluto 1.8", desc: "Use Pluto 1.8 (default)", needs_arg: false },
+    SlashCommand { cmd: "/models M2", desc: "Use Minico M2", needs_arg: false },
+    SlashCommand { cmd: "/models Neptun3 Two Pro", desc: "Use Neptun3 Two Pro", needs_arg: false },
+    SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 directly (ephemeral)", needs_arg: true },
+    SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
+    SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
+    SlashCommand { cmd: "/key", desc: "Update Wolkyen API key", needs_arg: false },
+    SlashCommand { cmd: "/fly", desc: "Set Fly API key", needs_arg: false },
+    SlashCommand { cmd: "/fly clear", desc: "Remove Fly API key", needs_arg: false },
+    SlashCommand { cmd: "/quit", desc: "Exit PlutoChat", needs_arg: false },
+    SlashCommand { cmd: "/exit", desc: "Exit PlutoChat", needs_arg: false },
 ];
 
-pub const SETTINGS_COUNT: usize = 6;
+pub const SETTINGS_COUNT: usize = 7;
 
 const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     None,
@@ -72,10 +79,12 @@ pub struct App {
     pub screen: Screen,
     pub api_key: String,
     pub fly_api_key: Option<String>,
+    pub model: String,
     pub bash_enabled: bool,
     pub bash_timeout_secs: Option<u64>,
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
+    pub web_fetch_enabled: bool,
 
     pub key_input: TextInput,
     pub show_key: bool,
@@ -85,6 +94,7 @@ pub struct App {
 
     pub settings_index: usize,
     pub settings_notice: Option<String>,
+    pub models_index: usize,
 
     pub input: TextInput,
     pub slash_selected: usize,
@@ -126,6 +136,8 @@ pub struct App {
     pub key_check_rx: mpsc::UnboundedReceiver<(KeyTarget, String, Result<(), String>)>,
     tool_tx: mpsc::UnboundedSender<(String, String)>,
     pub tool_rx: mpsc::UnboundedReceiver<(String, String)>,
+    fly_answer_tx: mpsc::UnboundedSender<Result<String, String>>,
+    pub fly_answer_rx: mpsc::UnboundedReceiver<Result<String, String>>,
     active_task: Option<JoinHandle<()>>,
 }
 
@@ -134,12 +146,18 @@ impl App {
         let (stream_tx, stream_rx) = mpsc::unbounded_channel();
         let (key_check_tx, key_check_rx) = mpsc::unbounded_channel();
         let (tool_tx, tool_rx) = mpsc::unbounded_channel();
+        let (fly_answer_tx, fly_answer_rx) = mpsc::unbounded_channel();
         let no_color = std::env::var_os("NO_COLOR").is_some();
 
         let (screen, cfg, from_initial_onboarding) = match existing_config {
             Some(cfg) => (Screen::Chat, cfg, false),
             None => (Screen::Onboarding, Config::default(), true),
         };
+
+        let models_index = MODELS
+            .iter()
+            .position(|m| m.id == cfg.model)
+            .unwrap_or(0);
 
         let http = reqwest::Client::builder()
             .user_agent(concat!("plutochat/", env!("CARGO_PKG_VERSION")))
@@ -150,10 +168,12 @@ impl App {
             screen,
             api_key: cfg.api_key,
             fly_api_key: cfg.fly_api_key,
+            model: cfg.model,
             bash_enabled: cfg.bash_enabled,
             bash_timeout_secs: cfg.bash_timeout_secs,
             web_search_enabled: cfg.web_search_enabled,
             web_search_max_per_turn: cfg.web_search_max_per_turn,
+            web_fetch_enabled: cfg.web_fetch_enabled,
 
             key_input: TextInput::new(),
             show_key: false,
@@ -163,6 +183,7 @@ impl App {
 
             settings_index: 0,
             settings_notice: None,
+            models_index,
 
             input: TextInput::new(),
             slash_selected: 0,
@@ -202,6 +223,8 @@ impl App {
             key_check_rx,
             tool_tx,
             tool_rx,
+            fly_answer_tx,
+            fly_answer_rx,
             active_task: None,
         }
     }
@@ -210,10 +233,12 @@ impl App {
         Config {
             api_key: self.api_key.clone(),
             fly_api_key: self.fly_api_key.clone(),
+            model: self.model.clone(),
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn,
+            web_fetch_enabled: self.web_fetch_enabled,
         }
     }
 
@@ -228,6 +253,10 @@ impl App {
         self.web_search_enabled && self.fly_api_key.is_some()
     }
 
+    pub fn model_display(&self) -> String {
+        api::model_display_name(&self.model)
+    }
+
     pub fn filtered_slash_commands(&self) -> Vec<&'static SlashCommand> {
         if self.screen != Screen::Chat || self.pending_approval.is_some() || self.is_busy() {
             return Vec::new();
@@ -239,7 +268,7 @@ impl App {
         let needle = text.to_lowercase();
         SLASH_COMMANDS
             .iter()
-            .filter(|c| c.cmd.starts_with(&needle))
+            .filter(|c| c.cmd.to_lowercase().starts_with(&needle))
             .collect()
     }
 
@@ -279,8 +308,46 @@ impl App {
         };
         self.input.clear();
         self.input.insert_str(cmd.cmd);
+        if cmd.needs_arg {
+            self.input.insert_char(' ');
+        }
         self.clamp_slash_selection();
         true
+    }
+
+    pub fn open_models(&mut self) {
+        self.models_index = MODELS
+            .iter()
+            .position(|m| m.id == self.model)
+            .unwrap_or(0);
+        self.screen = Screen::Models;
+    }
+
+    pub fn models_move_up(&mut self) {
+        if self.models_index == 0 {
+            self.models_index = MODELS.len() - 1;
+        } else {
+            self.models_index -= 1;
+        }
+    }
+
+    pub fn models_move_down(&mut self) {
+        self.models_index = (self.models_index + 1) % MODELS.len();
+    }
+
+    pub fn models_confirm(&mut self) {
+        if let Some(spec) = MODELS.get(self.models_index) {
+            self.select_model(spec.id, spec.display);
+        }
+        self.screen = Screen::Chat;
+    }
+
+    fn select_model(&mut self, id: &str, display: &str) {
+        self.model = id.to_string();
+        let _ = self.save_config();
+        self.messages
+            .push(ChatItem::ToolNote(format!("model: {display}")));
+        self.scroll_from_bottom = 0;
     }
 
     pub fn open_settings(&mut self) {
@@ -340,8 +407,9 @@ impl App {
                 }
             }
             3 => self.settings_adjust(1),
-            4 => self.bash_enabled = !self.bash_enabled,
-            5 => self.settings_adjust(1),
+            4 => self.web_fetch_enabled = !self.web_fetch_enabled,
+            5 => self.bash_enabled = !self.bash_enabled,
+            6 => self.settings_adjust(1),
             _ => {}
         }
     }
@@ -362,9 +430,12 @@ impl App {
                 self.web_search_max_per_turn = next as u8;
             }
             4 => {
-                self.bash_enabled = !self.bash_enabled;
+                self.web_fetch_enabled = !self.web_fetch_enabled;
             }
             5 => {
+                self.bash_enabled = !self.bash_enabled;
+            }
+            6 => {
                 let idx = BASH_TIMEOUT_PRESETS
                     .iter()
                     .position(|&v| v == self.bash_timeout_secs)
@@ -384,7 +455,7 @@ impl App {
                 self.fly_api_key = None;
                 self.settings_notice = Some("Fly API key cleared".to_string());
             }
-            5 => {
+            6 => {
                 self.bash_timeout_secs = None;
             }
             _ => {}
@@ -406,7 +477,7 @@ impl App {
             Screen::PlutoKey | Screen::FlyKey => {
                 self.screen = self.key_return_screen;
             }
-            Screen::Settings | Screen::Chat => {}
+            Screen::Settings | Screen::Models | Screen::Chat => {}
         }
     }
 
@@ -524,16 +595,27 @@ impl App {
             return;
         }
 
-        // If the slash command menu is open and user presses Enter, execute the highlighted command
+        // If the slash command menu is open and user presses Enter:
+        // - If selected command needs an argument (e.g. `/fly answer`), autocomplete with space.
+        // - Otherwise execute the selected command immediately.
         let matches = self.filtered_slash_commands();
         let raw = if !matches.is_empty() {
-            let selected = matches
-                .get(self.slash_selected)
-                .map(|c| c.cmd.to_string())
-                .unwrap_or_else(|| self.input.text().to_string());
-            self.input.clear();
-            self.slash_selected = 0;
-            selected
+            if let Some(sel) = matches.get(self.slash_selected) {
+                if sel.needs_arg {
+                    self.input.clear();
+                    self.input.insert_str(sel.cmd);
+                    self.input.insert_char(' ');
+                    self.clamp_slash_selection();
+                    return;
+                }
+                let cmd = sel.cmd.to_string();
+                self.input.clear();
+                self.slash_selected = 0;
+                cmd
+            } else {
+                self.slash_selected = 0;
+                self.input.take()
+            }
         } else {
             self.slash_selected = 0;
             self.input.take()
@@ -544,7 +626,10 @@ impl App {
             return;
         }
 
-        match trimmed {
+        let lower = trimmed.to_lowercase();
+
+        // Exact slash commands
+        match lower.as_str() {
             "/quit" | "/exit" => {
                 self.should_quit = true;
                 return;
@@ -555,6 +640,10 @@ impl App {
             }
             "/settings" => {
                 self.open_settings();
+                return;
+            }
+            "/models" => {
+                self.open_models();
                 return;
             }
             "/key" => {
@@ -581,22 +670,72 @@ impl App {
                 self.scroll_from_bottom = 0;
                 return;
             }
-            _ => {
-                if let Some(rest) = trimmed.strip_prefix("/fly ") {
-                    let key = rest.trim().to_string();
-                    if !key.is_empty() {
-                        self.key_checking = true;
-                        self.tool_status = Some("checking Fly key...".to_string());
-                        self.scroll_from_bottom = 0;
-                        let client = self.http.clone();
-                        let tx = self.key_check_tx.clone();
-                        tokio::spawn(async move {
-                            let res = api::validate_fly_key(client, key.clone()).await;
-                            let _ = tx.send((KeyTarget::Fly, key, res));
-                        });
-                        return;
-                    }
-                }
+            _ => {}
+        }
+
+        // `/models <name>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/models ") {
+            let arg = rest.trim();
+            if let Some(spec) = api::resolve_model(arg) {
+                self.select_model(spec.id, spec.display);
+            } else {
+                self.messages.push(ChatItem::Error(format!(
+                    "Unknown model '{arg}'. Try: Pluto 1.8, M2, Neptun3 Two Pro"
+                )));
+                self.scroll_from_bottom = 0;
+            }
+            return;
+        }
+
+        // `/fly answer "prompt"` or `/fly answer prompt` (uses fly-1.8 non-lite; NOT added to api_history!)
+        if let Some(rest) = strip_prefix_ci(trimmed, "/fly answer") {
+            let prompt = unquote(rest.trim());
+            if prompt.is_empty() {
+                self.messages.push(ChatItem::Error(
+                    "Usage: /fly answer \"your question\"".to_string(),
+                ));
+                self.scroll_from_bottom = 0;
+                return;
+            }
+            let Some(fly_key) = self.fly_api_key.clone() else {
+                self.messages.push(ChatItem::Error(
+                    "Fly API key not set — run /fly or /settings to add one.".to_string(),
+                ));
+                self.scroll_from_bottom = 0;
+                return;
+            };
+
+            // Displayed in chat, intentionally NOT added to `self.api_history`
+            self.messages.push(ChatItem::User(prompt.clone()));
+            self.messages
+                .push(ChatItem::ToolNote("fly 1.8 (not in AI memory)".to_string()));
+            self.tool_status = Some("searching...".to_string());
+            self.scroll_from_bottom = 0;
+
+            let client = self.http.clone();
+            let tx = self.fly_answer_tx.clone();
+            let handle = tokio::spawn(async move {
+                let res = api::fly_answer(client, fly_key, prompt).await;
+                let _ = tx.send(res);
+            });
+            self.active_task = Some(handle);
+            return;
+        }
+
+        // `/fly <key>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/fly ") {
+            let key = rest.trim().to_string();
+            if !key.is_empty() {
+                self.key_checking = true;
+                self.tool_status = Some("checking Fly key...".to_string());
+                self.scroll_from_bottom = 0;
+                let client = self.http.clone();
+                let tx = self.key_check_tx.clone();
+                tokio::spawn(async move {
+                    let res = api::validate_fly_key(client, key.clone()).await;
+                    let _ = tx.send((KeyTarget::Fly, key, res));
+                });
+                return;
             }
         }
 
@@ -607,6 +746,21 @@ impl App {
         self.web_searches_this_turn = 0;
 
         self.start_assistant_turn();
+    }
+
+    pub fn handle_fly_answer_result(&mut self, result: Result<String, String>) {
+        self.active_task = None;
+        self.tool_status = None;
+        match result {
+            Ok(answer) => {
+                // Printed like an assistant message, but NOT pushed to `self.api_history`
+                self.messages.push(ChatItem::Assistant(answer));
+            }
+            Err(err) => {
+                self.messages.push(ChatItem::Error(err));
+            }
+        }
+        self.scroll_from_bottom = 0;
     }
 
     fn start_assistant_turn(&mut self) {
@@ -625,9 +779,11 @@ impl App {
         let handle = api::stream_chat(
             self.http.clone(),
             self.api_key.clone(),
+            self.model.clone(),
             self.api_history.clone(),
             self.bash_enabled,
             self.effective_web_search(),
+            self.web_fetch_enabled,
             self.stream_tx.clone(),
         );
         self.active_task = Some(handle);
@@ -730,7 +886,7 @@ impl App {
                         }
                     }
                 }
-                if err.contains("(401)") || err.contains("(403)") {
+                if err.contains("(401)") {
                     Config::remove();
                 }
                 self.messages.push(ChatItem::Error(err));
@@ -840,6 +996,45 @@ impl App {
                         Ok(res) => res,
                         Err(err) => format!("search error: {err}"),
                     };
+                    let _ = tx.send((id, out));
+                });
+                self.active_task = Some(handle);
+            }
+            "web_fetch" => {
+                if !self.web_fetch_enabled {
+                    self.api_history.push(ApiMessage::tool_result(
+                        call.id,
+                        "error: web_fetch tool is disabled in settings.".to_string(),
+                    ));
+                    self.process_next_tool();
+                    return;
+                }
+                let url = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if url.is_empty() {
+                    self.api_history.push(ApiMessage::tool_result(
+                        call.id,
+                        "error: empty URL".to_string(),
+                    ));
+                    self.process_next_tool();
+                    return;
+                }
+
+                self.messages
+                    .push(ChatItem::ToolNote(format!("fetch: {url}")));
+                self.tool_status = Some("fetching...".to_string());
+                self.active_tool_call_id = Some(call.id.clone());
+                self.scroll_from_bottom = 0;
+
+                let client = self.http.clone();
+                let tx = self.tool_tx.clone();
+                let id = call.id;
+                let handle = tokio::spawn(async move {
+                    let out = tools::web_fetch(client, url).await;
                     let _ = tx.send((id, out));
                 });
                 self.active_task = Some(handle);
@@ -987,5 +1182,26 @@ impl App {
         self.active_assistant_idx = None;
         self.active_task = None;
         self.token_samples.clear();
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn unquote(s: &str) -> String {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
     }
 }

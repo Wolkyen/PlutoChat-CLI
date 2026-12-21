@@ -4,6 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::api::MODELS;
 use crate::app::{App, ChatItem, Screen};
 use crate::markdown;
 use crate::tools;
@@ -53,6 +54,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             "Get a Fly API key at https://wolkyen.com/fly-api and paste it below (Esc to cancel).",
         ),
         Screen::Settings => draw_settings(frame, app, area),
+        Screen::Models => draw_models(frame, app, area),
         Screen::Chat => draw_chat(frame, app, area),
     }
 }
@@ -250,6 +252,12 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         val_style,
     );
 
+    let fetch_val = if app.web_fetch_enabled {
+        ("on".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
+
     let bash_val = if app.bash_enabled {
         ("on".to_string(), on_style)
     } else {
@@ -262,11 +270,12 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     };
     let bash_timeout_val = (format!("< {timeout_str} >"), val_style);
 
-    let rows: [(&str, (String, Style)); 6] = [
+    let rows: [(&str, (String, Style)); 7] = [
         ("Wolkyen API key", pluto_val),
         ("Fly API key", fly_val),
         ("Web search", search_val),
         ("Web search limit", search_limit_val),
+        ("Web fetch tool", fetch_val),
         ("Bash tool", bash_val),
         ("Bash timeout", bash_timeout_val),
     ];
@@ -278,7 +287,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::default());
 
     for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
-        if idx == 2 || idx == 4 {
+        if idx == 2 || idx == 5 {
             lines.push(Line::default());
         }
         let selected = idx == app.settings_index;
@@ -311,6 +320,96 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             muted_style,
         )));
     }
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner_x,
+            y: area.y,
+            width: inner_w,
+            height: area.height,
+        },
+    );
+}
+
+fn draw_models(frame: &mut Frame, app: &App, area: Rect) {
+    let no_color = app.no_color;
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let title_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let active_prefix_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+    };
+    let active_label_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+    };
+    let muted_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let current_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Green)
+    };
+
+    let rule = "─".repeat(inner_w as usize);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("Models", title_style)));
+    lines.push(Line::from(Span::styled(rule.clone(), bar_style)));
+    lines.push(Line::default());
+
+    for (idx, spec) in MODELS.iter().enumerate() {
+        let selected = idx == app.models_index;
+        let is_current = app.model == spec.id;
+        let prefix = if selected {
+            Span::styled("> ", active_prefix_style)
+        } else {
+            Span::raw("  ")
+        };
+        let label = format!("{:<20}", spec.display);
+        let id_col = format!("{:<18}", spec.id);
+        let mut spans = vec![
+            prefix,
+            Span::styled(
+                label,
+                if selected {
+                    active_label_style
+                } else {
+                    Style::default()
+                },
+            ),
+            Span::styled(id_col, muted_style),
+        ];
+        if is_current {
+            spans.push(Span::styled("active", current_style));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(rule, bar_style)));
+    lines.push(Line::from(Span::styled(
+        "↑/↓ select · Enter use model · Esc cancel",
+        muted_style,
+    )));
 
     frame.render_widget(
         Paragraph::new(lines),
@@ -560,7 +659,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Span::raw("  ")
             };
-            let cname = format!("{:<13}", item.cmd);
+            let cname = format!("{:<24}", item.cmd);
             slash_lines.push(Line::from(vec![
                 prefix,
                 Span::styled(cname, if is_sel { sel_cmd } else { cmd_style }),
@@ -718,7 +817,12 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 
-    // Minimal 1-line footer: live real-time tok/s at the bottom-left
+    // Minimal 1-line footer: active model on the bottom-left, live real-time tok/s beside it to the right
+    let model_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::LightBlue)
+    };
     let tps_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else if app.is_streaming {
@@ -726,9 +830,14 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Style::default().fg(Color::DarkGray)
     };
+    let model_label = app.model_display();
     let tps_text = format!("{:.1} tok/s", app.current_tps);
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(tps_text, tps_style))),
+        Paragraph::new(Line::from(vec![
+            Span::styled(model_label, model_style),
+            Span::raw("   "),
+            Span::styled(tps_text, tps_style),
+        ])),
         footer_area,
     );
 }

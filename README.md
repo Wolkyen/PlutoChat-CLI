@@ -1,15 +1,15 @@
 # PlutoChat CLI
 
-Terminal client for the **Wolkyen API** (`Pluto 1.8`, `Minico M2`), made by [Wolkyen](https://wolkyen.com).
+Terminal client for the **Wolkyen API** (`Pluto 1.8`, `Pluto 1.8 Lite`, `Minico M2`), made by [Wolkyen](https://wolkyen.com).
 
 Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
 ## Features
 
-- **Multi-model switching & reasoning effort:** Switch between `Pluto 1.8` (default) and `Minico M2` anytime with `/model Pluto 1.8`, `/model M2`, or `/model` for an interactive picker. Control reasoning depth with `/effort low` or `/effort high` (default: `High`). Active model, effort, and real-time `tok/s` are shown at the bottom-left.
+- **Multi-model switching, effort & speed:** Switch between `Pluto 1.8` (default), `Pluto 1.8 Lite`, and `Minico M2` anytime with `/model Pluto 1.8`, `/model Pluto 1.8 Lite`, `/model M2`, or `/model` for an interactive picker. Control reasoning depth on `Pluto 1.8` & `M2` with `/effort low` or `/effort high` (default: `High`), and switch speed on `Pluto 1.8 Lite` with `/speed fast` (default) or `/speed ultrafast` (Wolkyen Pro). Active model, mode, and real-time `tok/s` are shown at the bottom-left.
 - **Controlled `bash` tool:** Every requested shell command waits for strict `y` / `n` approval (`v` opens a scrollable full-command viewer when truncated). Uses `bash` on Linux/macOS and PowerShell automatically on Windows, with on/off toggle and configurable timeout (default: infinite) in `/settings`.
-- **Headless one-shot mode (`pluto oneshot "<prompt>"`):** Runs your task in the background with auto-approved bash (requires bash enabled in `/settings` and explicit `y`/`n` confirmation before starting), then prints only the model's final answer and exits.
-- **Built-in self-updater (`pluto update`):** Automatically detects your OS & architecture (`linux-x86_64`, `linux-i686`, `linux-arm64`, `linux-armv7`, `macos-arm64`, `windows-x86_64`), shows disk space needed, asks `y`/`n`, streams with a live progress bar, and updates in-place while keeping your settings and encrypted API keys.
+- **Headless one-shot mode (`pluto oneshot "<prompt>"`):** Runs your task in the background with auto-approved bash (requires bash enabled in `/settings` and explicit `y`/`n` confirmation before starting), then prints only the model's final answer and exits. Dedicated **Oneshot settings** in `/settings` let you pick the oneshot model, effort (`Low`/`High` for `Pluto 1.8` & `M2`) or speed (`Fast`/`Ultrafast` for `Pluto 1.8 Lite`), max bash rounds (default: unlimited), web search mode (`off`, `Fly`, `Fetch`, `Fly + Fetch`), and web rounds.
+- **Built-in self-updater (`pluto update`):** Automatically detects your OS & architecture (`linux-x86_64`, `linux-i686`, `linux-arm64`, `linux-armv7`, `macos-arm64`, `windows-x86_64`), verifies Ed25519-signed release checksums, shows disk space needed, asks `y`/`n`, streams with a live progress bar, and updates in-place while keeping your settings and encrypted API keys.
 - **Built-in `web_fetch` tool:** Fetches clean plain text from any public URL (capped at 2,000 characters, stripping HTML, scripts, images, videos, and other non-text elements). Works without a Fly API key and can be toggled in `/settings`.
 - **Optional Fly web search & `/fly answer`:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup, via `/fly`, or in `/settings` to enable the `web_search` tool (powered by `fly-1.8-lite`, configurable per-turn limit, default 2) and `/fly answer "prompt"` (direct `fly-1.8-lite` answer printed in chat without entering AI memory).
 
@@ -79,8 +79,9 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 | `Ctrl+C` | Cancel active stream/tool, or quit |
 | `Ctrl+L` or `/clear` | Clear conversation |
 | `/model` or `/models` | Open model picker (supports `Tab` completion after `/model `) |
-| `/model Pluto 1.8` / `/model M2` | Switch active model directly |
-| `/effort` / `/effort low` / `/effort high` | Toggle or set reasoning effort (`Low` / `High`, default `High`) |
+| `/model Pluto 1.8` / `/model Pluto 1.8 Lite` / `/model M2` | Switch active model directly |
+| `/effort` / `/effort low` / `/effort high` | Toggle or set reasoning effort on `Pluto 1.8` & `M2` (`Low` / `High`, default `High`) |
+| `/speed` / `/speed fast` / `/speed ultrafast` | Toggle or set speed mode on `Pluto 1.8 Lite` (`Fast` default, `Ultrafast` Pro) |
 | `/fly answer "prompt"` | Direct Fly 1.8 Lite answer (ephemeral, not in AI memory) |
 | `/settings` | Open interactive settings menu (`Esc` saves & closes) |
 | `/key` | Update Wolkyen API key |

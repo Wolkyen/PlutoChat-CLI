@@ -180,6 +180,7 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
             Screen::Onboarding | Screen::PlutoKey => handle_key_prompt(app, key, KeyTarget::Pluto),
             Screen::OnboardingFly | Screen::FlyKey => handle_key_prompt(app, key, KeyTarget::Fly),
             Screen::Settings => handle_settings_key(app, key),
+            Screen::OneshotSettings => handle_oneshot_settings_key(app, key),
             Screen::Models => handle_models_key(app, key),
             Screen::Chat => handle_chat_key(app, key),
         },
@@ -197,7 +198,7 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
                     app.clamp_slash_selection();
                 }
             }
-            Screen::Settings | Screen::Models => {}
+            Screen::Settings | Screen::OneshotSettings | Screen::Models => {}
         },
         Event::Mouse(mouse) if app.screen == Screen::Chat => match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -278,6 +279,34 @@ fn handle_settings_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => app.settings_adjust(1),
         (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => app.settings_activate(),
         (KeyCode::Backspace, _) | (KeyCode::Delete, _) => app.settings_clear_selected(),
+        _ => {}
+    }
+}
+
+fn handle_oneshot_settings_key(app: &mut App, key: KeyEvent) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+            app.close_oneshot_settings();
+        }
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            app.close_oneshot_settings();
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+            app.oneshot_settings_move_up()
+        }
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+            app.oneshot_settings_move_down()
+        }
+        (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => {
+            app.oneshot_settings_adjust(-1)
+        }
+        (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => {
+            app.oneshot_settings_adjust(1)
+        }
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
+            app.oneshot_settings_adjust(1)
+        }
+        (KeyCode::Backspace, _) | (KeyCode::Delete, _) => app.oneshot_settings_clear_selected(),
         _ => {}
     }
 }

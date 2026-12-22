@@ -9,9 +9,73 @@ use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{self, ReasoningEffort};
+use crate::api::{self, ReasoningEffort, SpeedMode};
 
 const ENC_PREFIX: &str = "enc:v1:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneshotWebMode {
+    Off,
+    Fly,
+    Fetch,
+    Both,
+}
+
+impl Default for OneshotWebMode {
+    fn default() -> Self {
+        Self::Both
+    }
+}
+
+impl OneshotWebMode {
+    pub const ALL: &[Self] = &[Self::Off, Self::Fly, Self::Fetch, Self::Both];
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fly => "fly",
+            Self::Fetch => "fetch",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "fly" => Some(Self::Fly),
+            "fetch" => Some(Self::Fetch),
+            "both" | "fly+fetch" | "all" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fly => "Fly",
+            Self::Fetch => "Fetch",
+            Self::Both => "Fly + Fetch",
+        }
+    }
+
+    pub fn uses_fly(self) -> bool {
+        matches!(self, Self::Fly | Self::Both)
+    }
+
+    pub fn uses_fetch(self) -> bool {
+        matches!(self, Self::Fetch | Self::Both)
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn step(self, dir: i32) -> Self {
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as i32;
+        let len = Self::ALL.len() as i32;
+        Self::ALL[(idx + dir).rem_euclid(len) as usize]
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -31,12 +95,21 @@ pub struct Config {
     pub fly_api_key: Option<String>,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    pub lite_speed_mode: SpeedMode,
     pub bash_enabled: bool,
     /// `None` means infinite (no timeout).
     pub bash_timeout_secs: Option<u64>,
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
     pub web_fetch_enabled: bool,
+    // Oneshot-specific settings
+    pub oneshot_model: String,
+    pub oneshot_reasoning_effort: ReasoningEffort,
+    pub oneshot_speed_mode: SpeedMode,
+    /// `None` means unlimited bash rounds in oneshot mode.
+    pub oneshot_max_bash_rounds: Option<u32>,
+    pub oneshot_web_mode: OneshotWebMode,
+    pub oneshot_web_max_rounds: u8,
 }
 
 impl Default for Config {
@@ -46,11 +119,18 @@ impl Default for Config {
             fly_api_key: None,
             model: default_model(),
             reasoning_effort: ReasoningEffort::High,
+            lite_speed_mode: SpeedMode::Fast,
             bash_enabled: true,
             bash_timeout_secs: None,
             web_search_enabled: true,
             web_search_max_per_turn: 2,
             web_fetch_enabled: true,
+            oneshot_model: default_model(),
+            oneshot_reasoning_effort: ReasoningEffort::High,
+            oneshot_speed_mode: SpeedMode::Fast,
+            oneshot_max_bash_rounds: None,
+            oneshot_web_mode: OneshotWebMode::Both,
+            oneshot_web_max_rounds: 2,
         }
     }
 }
@@ -73,6 +153,8 @@ struct StoredConfig {
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lite_speed_mode: Option<String>,
     #[serde(default = "default_true")]
     bash_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +165,18 @@ struct StoredConfig {
     web_search_max_per_turn: u8,
     #[serde(default = "default_true")]
     web_fetch_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oneshot_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oneshot_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oneshot_speed_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oneshot_max_bash_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oneshot_web_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oneshot_web_max_rounds: Option<u8>,
 }
 
 impl Config {
@@ -133,17 +227,54 @@ impl Config {
             .as_deref()
             .and_then(ReasoningEffort::parse)
             .unwrap_or_default();
+        let lite_speed_mode = stored
+            .lite_speed_mode
+            .as_deref()
+            .and_then(SpeedMode::parse)
+            .unwrap_or_default();
+
+        let oneshot_model = stored
+            .oneshot_model
+            .as_deref()
+            .map(api::normalize_model)
+            .unwrap_or_else(|| normalized_model.clone());
+        let oneshot_reasoning_effort = stored
+            .oneshot_reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse)
+            .unwrap_or(reasoning_effort);
+        let oneshot_speed_mode = stored
+            .oneshot_speed_mode
+            .as_deref()
+            .and_then(SpeedMode::parse)
+            .unwrap_or(lite_speed_mode);
+        let oneshot_web_mode = stored
+            .oneshot_web_mode
+            .as_deref()
+            .and_then(OneshotWebMode::parse)
+            .unwrap_or_default();
+        let oneshot_web_max_rounds = stored
+            .oneshot_web_max_rounds
+            .unwrap_or(2)
+            .clamp(1, 20);
 
         let cfg = Self {
             api_key,
             fly_api_key,
             model: normalized_model,
             reasoning_effort,
+            lite_speed_mode,
             bash_enabled: stored.bash_enabled,
             bash_timeout_secs: stored.bash_timeout_secs,
             web_search_enabled: stored.web_search_enabled,
             web_search_max_per_turn: stored.web_search_max_per_turn.max(1),
             web_fetch_enabled: stored.web_fetch_enabled,
+            oneshot_model,
+            oneshot_reasoning_effort,
+            oneshot_speed_mode,
+            oneshot_max_bash_rounds: stored.oneshot_max_bash_rounds.filter(|&n| n > 0),
+            oneshot_web_mode,
+            oneshot_web_max_rounds,
         };
 
         // Silently upgrade legacy plaintext config to encrypted + atomic 0600 storage
@@ -178,11 +309,18 @@ impl Config {
             fly_api_key: None,
             model: api::normalize_model(&self.model),
             reasoning_effort: Some(self.reasoning_effort.as_api_str().to_string()),
+            lite_speed_mode: Some(self.lite_speed_mode.as_config_str().to_string()),
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn.max(1),
             web_fetch_enabled: self.web_fetch_enabled,
+            oneshot_model: Some(api::normalize_model(&self.oneshot_model)),
+            oneshot_reasoning_effort: Some(self.oneshot_reasoning_effort.as_api_str().to_string()),
+            oneshot_speed_mode: Some(self.oneshot_speed_mode.as_config_str().to_string()),
+            oneshot_max_bash_rounds: self.oneshot_max_bash_rounds.filter(|&n| n > 0),
+            oneshot_web_mode: Some(self.oneshot_web_mode.as_config_str().to_string()),
+            oneshot_web_max_rounds: Some(self.oneshot_web_max_rounds.clamp(1, 20)),
         };
 
         let json = serde_json::to_string_pretty(&stored)
@@ -190,12 +328,6 @@ impl Config {
 
         write_atomic_private(&path, json.as_bytes())?;
         Ok(path)
-    }
-
-    pub fn remove() {
-        if let Ok(path) = Self::config_path() {
-            let _ = fs::remove_file(path);
-        }
     }
 }
 

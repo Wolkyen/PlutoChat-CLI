@@ -3,14 +3,40 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::StreamExt;
+use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Wolkyen/PlutoChat-CLI/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/Wolkyen/PlutoChat-CLI/releases/download/";
+const MAX_BINARY_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+/// Pinned offline Ed25519 public key used to verify `SHA256SUMS.sig` on every release.
+/// The private key is kept offline and never stored in GitHub or CI.
+const RELEASE_SIGNING_PUBKEY: [u8; 32] = [
+    0xf7, 0xaa, 0x94, 0xd1, 0xd1, 0x4e, 0x40, 0x9f,
+    0x21, 0x16, 0x7f, 0xf2, 0xda, 0xa4, 0xd8, 0xea,
+    0xde, 0xa8, 0x3e, 0x85, 0xe2, 0x8a, 0xed, 0x75,
+    0xd3, 0x74, 0x6b, 0xa2, 0xe1, 0x65, 0x1b, 0x1e,
+];
+
+fn is_allowed_download_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
 
 #[derive(Debug, Deserialize)]
 struct ReleaseInfo {
@@ -123,6 +149,19 @@ pub async fn run_update(force: bool) -> i32 {
 
     let client = match reqwest::Client::builder()
         .user_agent(concat!("plutochat/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let url = attempt.url();
+            if url.scheme() != "https" {
+                return attempt.error("non-HTTPS redirect rejected");
+            }
+            match url.host_str() {
+                Some(h) if is_allowed_download_host(h) => attempt.follow(),
+                _ => attempt.error("redirect to untrusted host rejected"),
+            }
+        }))
         .build()
     {
         Ok(c) => c,
@@ -190,6 +229,51 @@ pub async fn run_update(force: bool) -> i32 {
         eprintln!("error: unexpected download URL rejected for safety.");
         return 1;
     }
+
+    if asset.size == 0 || asset.size > MAX_BINARY_BYTES {
+        eprintln!("error: release asset size out of allowed bounds.");
+        return 1;
+    }
+
+    // Require signed release manifest (SHA256SUMS + SHA256SUMS.sig) before downloading or installing.
+    let Some(sums_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS") else {
+        eprintln!(
+            "error: release {latest_tag} is missing SHA256SUMS — refusing unverified update."
+        );
+        return 1;
+    };
+    let Some(sig_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS.sig") else {
+        eprintln!(
+            "error: release {latest_tag} is missing SHA256SUMS.sig — refusing unsigned update."
+        );
+        return 1;
+    };
+    if !sums_asset
+        .browser_download_url
+        .starts_with(ALLOWED_DOWNLOAD_PREFIX)
+        || !sig_asset
+            .browser_download_url
+            .starts_with(ALLOWED_DOWNLOAD_PREFIX)
+    {
+        eprintln!("error: unexpected manifest URL rejected for safety.");
+        return 1;
+    }
+
+    let expected_sha256 = match fetch_and_verify_manifest(
+        &client,
+        &sums_asset.browser_download_url,
+        &sig_asset.browser_download_url,
+        &latest_tag,
+        &asset.name,
+    )
+    .await
+    {
+        Ok(digest) => digest,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
 
     let raw_exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -263,7 +347,7 @@ pub async fn run_update(force: bool) -> i32 {
         }
     };
 
-    if let Err(e) = download_with_progress(
+    let actual_sha256 = match download_with_progress(
         &client,
         &asset.browser_download_url,
         asset.size,
@@ -271,8 +355,19 @@ pub async fn run_update(force: bool) -> i32 {
     )
     .await
     {
+        Ok(digest) => digest,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!("\nerror: {e}");
+            return 1;
+        }
+    };
+
+    if !ct_eq_32(&actual_sha256, &expected_sha256) {
         let _ = fs::remove_file(&tmp_path);
-        eprintln!("\nerror: {e}");
+        eprintln!(
+            "error: SHA-256 checksum mismatch — downloaded binary does not match signed release manifest."
+        );
         return 1;
     }
 
@@ -288,8 +383,114 @@ pub async fn run_update(force: bool) -> i32 {
         return 1;
     }
 
-    println!("Updated PlutoChat CLI to {latest_tag}. Settings and API keys preserved.");
+    println!("Verified signature & checksum. Updated PlutoChat CLI to {latest_tag}. Settings and API keys preserved.");
     0
+}
+
+async fn fetch_small_asset(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("failed downloading release manifest: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "failed downloading release manifest (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading release manifest: {e}"))?;
+    if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("release manifest size is invalid".to_string());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn fetch_and_verify_manifest(
+    client: &reqwest::Client,
+    sums_url: &str,
+    sig_url: &str,
+    expected_tag: &str,
+    asset_name: &str,
+) -> Result<[u8; 32], String> {
+    let sums_bytes = fetch_small_asset(client, sums_url).await?;
+    let sig_bytes = fetch_small_asset(client, sig_url).await?;
+
+    let sig_raw = if sig_bytes.len() == 64 {
+        sig_bytes
+    } else {
+        let s = std::str::from_utf8(&sig_bytes)
+            .map_err(|_| "invalid signature encoding".to_string())?
+            .trim();
+        let decoded = B64
+            .decode(s)
+            .map_err(|_| "invalid base64 release signature".to_string())?;
+        if decoded.len() != 64 {
+            return Err("invalid Ed25519 signature length".to_string());
+        }
+        decoded
+    };
+
+    let verifier = UnparsedPublicKey::new(&ED25519, &RELEASE_SIGNING_PUBKEY);
+    verifier.verify(&sums_bytes, &sig_raw).map_err(|_| {
+        "Ed25519 signature verification failed — update rejected for security.".to_string()
+    })?;
+
+    let manifest = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| "release manifest is not valid UTF-8".to_string())?;
+
+    let expected_header = format!("# tag: {expected_tag}");
+    let first_line = manifest.lines().next().unwrap_or("").trim();
+    if first_line != expected_header {
+        return Err(format!(
+            "signed manifest tag mismatch (expected '{expected_header}') — update rejected."
+        ));
+    }
+
+    for line in manifest.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hex_hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if name == asset_name {
+            return parse_sha256_hex(hex_hash);
+        }
+    }
+
+    Err(format!(
+        "signed manifest does not contain an entry for '{asset_name}'."
+    ))
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err("invalid SHA-256 length in manifest".to_string());
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let byte_str = &hex[i * 2..i * 2 + 2];
+        *slot = u8::from_str_radix(byte_str, 16)
+            .map_err(|_| "invalid SHA-256 hex in manifest".to_string())?;
+    }
+    Ok(out)
 }
 
 async fn download_with_progress(
@@ -297,7 +498,7 @@ async fn download_with_progress(
     url: &str,
     expected_size: u64,
     dest: &Path,
-) -> Result<(), String> {
+) -> Result<[u8; 32], String> {
     let resp = client
         .get(url)
         .send()
@@ -309,8 +510,12 @@ async fn download_with_progress(
     }
 
     let total = resp.content_length().unwrap_or(expected_size);
+    if total > MAX_BINARY_BYTES {
+        return Err("download exceeds maximum allowed binary size".to_string());
+    }
     let mut file = File::create(dest).map_err(|e| format!("cannot create temp file: {e}"))?;
     let mut stream = resp.bytes_stream();
+    let mut hasher = Context::new(&SHA256);
 
     let mut downloaded: u64 = 0;
     let started = Instant::now();
@@ -320,9 +525,13 @@ async fn download_with_progress(
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("download interrupted: {e}"))?;
+        downloaded += bytes.len() as u64;
+        if downloaded > MAX_BINARY_BYTES {
+            return Err("download exceeded maximum allowed binary size".to_string());
+        }
+        hasher.update(&bytes);
         file.write_all(&bytes)
             .map_err(|e| format!("failed writing binary: {e}"))?;
-        downloaded += bytes.len() as u64;
 
         let now = Instant::now();
         if now.duration_since(last_draw) >= Duration::from_millis(50) || downloaded >= total {
@@ -339,7 +548,11 @@ async fn download_with_progress(
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     draw_progress(downloaded, total.max(downloaded), downloaded as f64 / elapsed);
     println!();
-    Ok(())
+
+    let digest = hasher.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
 }
 
 fn draw_progress(downloaded: u64, total: u64, bytes_per_sec: f64) {

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::api::{self, ApiMessage, MODELS, ReasoningEffort, StreamEvent, ToolCall};
-use crate::config::Config;
+use crate::api::{self, ApiMessage, MODELS, ReasoningEffort, SpeedMode, StreamEvent, ToolCall};
+use crate::config::{Config, OneshotWebMode};
 use crate::input::TextInput;
 use crate::tools;
 
@@ -16,6 +16,7 @@ pub enum Screen {
     PlutoKey,
     FlyKey,
     Settings,
+    OneshotSettings,
     Models,
     Chat,
 }
@@ -58,6 +59,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/model", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/models", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/effort", desc: "Set reasoning effort (low / high)", needs_arg: false },
+    SlashCommand { cmd: "/speed", desc: "Set Pluto 1.8 Lite speed (fast / ultrafast)", needs_arg: false },
     SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 Lite directly (ephemeral)", needs_arg: true },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
@@ -68,7 +70,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/exit", desc: "Exit PlutoChat", needs_arg: false },
 ];
 
-pub const SETTINGS_COUNT: usize = 8;
+pub const SETTINGS_COUNT: usize = 9;
 
 const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     None,
@@ -81,17 +83,38 @@ const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     Some(3600),
 ];
 
+const ONESHOT_BASH_ROUND_PRESETS: &[Option<u32>] = &[
+    None,
+    Some(1),
+    Some(2),
+    Some(3),
+    Some(5),
+    Some(8),
+    Some(10),
+    Some(15),
+    Some(20),
+    Some(30),
+    Some(50),
+];
+
 pub struct App {
     pub screen: Screen,
     pub api_key: String,
     pub fly_api_key: Option<String>,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    pub lite_speed_mode: SpeedMode,
     pub bash_enabled: bool,
     pub bash_timeout_secs: Option<u64>,
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
     pub web_fetch_enabled: bool,
+    pub oneshot_model: String,
+    pub oneshot_reasoning_effort: ReasoningEffort,
+    pub oneshot_speed_mode: SpeedMode,
+    pub oneshot_max_bash_rounds: Option<u32>,
+    pub oneshot_web_mode: OneshotWebMode,
+    pub oneshot_web_max_rounds: u8,
 
     pub key_input: TextInput,
     pub show_key: bool,
@@ -100,6 +123,7 @@ pub struct App {
     key_return_screen: Screen,
 
     pub settings_index: usize,
+    pub oneshot_settings_index: usize,
     pub settings_notice: Option<String>,
     pub models_index: usize,
 
@@ -177,11 +201,18 @@ impl App {
             fly_api_key: cfg.fly_api_key,
             model: cfg.model,
             reasoning_effort: cfg.reasoning_effort,
+            lite_speed_mode: cfg.lite_speed_mode,
             bash_enabled: cfg.bash_enabled,
             bash_timeout_secs: cfg.bash_timeout_secs,
             web_search_enabled: cfg.web_search_enabled,
             web_search_max_per_turn: cfg.web_search_max_per_turn,
             web_fetch_enabled: cfg.web_fetch_enabled,
+            oneshot_model: cfg.oneshot_model,
+            oneshot_reasoning_effort: cfg.oneshot_reasoning_effort,
+            oneshot_speed_mode: cfg.oneshot_speed_mode,
+            oneshot_max_bash_rounds: cfg.oneshot_max_bash_rounds,
+            oneshot_web_mode: cfg.oneshot_web_mode,
+            oneshot_web_max_rounds: cfg.oneshot_web_max_rounds,
 
             key_input: TextInput::new(),
             show_key: false,
@@ -190,6 +221,7 @@ impl App {
             key_return_screen: Screen::Chat,
 
             settings_index: 0,
+            oneshot_settings_index: 0,
             settings_notice: None,
             models_index,
 
@@ -243,11 +275,18 @@ impl App {
             fly_api_key: self.fly_api_key.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort,
+            lite_speed_mode: self.lite_speed_mode,
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn,
             web_fetch_enabled: self.web_fetch_enabled,
+            oneshot_model: self.oneshot_model.clone(),
+            oneshot_reasoning_effort: self.oneshot_reasoning_effort,
+            oneshot_speed_mode: self.oneshot_speed_mode,
+            oneshot_max_bash_rounds: self.oneshot_max_bash_rounds,
+            oneshot_web_mode: self.oneshot_web_mode,
+            oneshot_web_max_rounds: self.oneshot_web_max_rounds,
         }
     }
 
@@ -302,8 +341,11 @@ impl App {
                 .collect();
         }
 
-        // Dynamic effort completions for `/effort <prefix>` (only low / high)
+        // Dynamic effort completions for `/effort <prefix>` (only when model supports low / high)
         if let Some(rest) = strip_prefix_ci(text, "/effort ") {
+            if !api::supports_reasoning_effort(&self.model) {
+                return Vec::new();
+            }
             let q = rest.trim().to_lowercase();
             let options = [
                 ("low", "Low", "Faster responses with lighter reasoning"),
@@ -322,10 +364,43 @@ impl App {
                 .collect();
         }
 
+        // Dynamic speed completions for `/speed <prefix>` (only when Pluto 1.8 Lite is selected)
+        if let Some(rest) = strip_prefix_ci(text, "/speed ") {
+            if !api::supports_speed_mode(&self.model) {
+                return Vec::new();
+            }
+            let q = rest.trim().to_lowercase();
+            let options = [
+                ("fast", "Fast", "Fast mode (default)"),
+                ("ultrafast", "Ultrafast", "Ultrafast mode (Wolkyen Pro)"),
+            ];
+            return options
+                .into_iter()
+                .filter(|(id, disp, _)| {
+                    q.is_empty() || id.starts_with(&q) || disp.to_lowercase().starts_with(&q)
+                })
+                .map(|(id, _, desc)| SlashSuggestion {
+                    cmd: format!("/speed {id}"),
+                    desc: desc.to_string(),
+                    needs_arg: false,
+                })
+                .collect();
+        }
+
         let needle = text.to_lowercase();
+        let has_effort = api::supports_reasoning_effort(&self.model);
+        let has_speed = api::supports_speed_mode(&self.model);
         SLASH_COMMANDS
             .iter()
-            .filter(|c| c.cmd.to_lowercase().starts_with(&needle))
+            .filter(|c| {
+                if c.cmd == "/effort" && !has_effort {
+                    return false;
+                }
+                if c.cmd == "/speed" && !has_speed {
+                    return false;
+                }
+                c.cmd.to_lowercase().starts_with(&needle)
+            })
             .map(|c| SlashSuggestion {
                 cmd: c.cmd.to_string(),
                 desc: c.desc.to_string(),
@@ -371,7 +446,11 @@ impl App {
         let mut completed = item.cmd.clone();
         if item.needs_arg {
             completed.push(' ');
-        } else if completed == "/model" || completed == "/models" || completed == "/effort" {
+        } else if completed == "/model"
+            || completed == "/models"
+            || completed == "/effort"
+            || completed == "/speed"
+        {
             // Add trailing space on Tab so argument completions appear immediately
             completed.push(' ');
         }
@@ -412,20 +491,49 @@ impl App {
     fn select_model(&mut self, id: &str, display: &str) {
         self.model = id.to_string();
         let _ = self.save_config();
-        self.messages.push(ChatItem::ToolNote(format!(
-            "model: {display} ({})",
+        let mode_str = if api::supports_speed_mode(id) {
+            self.lite_speed_mode.display()
+        } else {
             self.reasoning_effort.display()
+        };
+        self.messages.push(ChatItem::ToolNote(format!(
+            "model: {display} ({mode_str})"
         )));
         self.scroll_from_bottom = 0;
     }
 
     fn set_effort(&mut self, effort: ReasoningEffort) {
+        if !api::supports_reasoning_effort(&self.model) {
+            self.messages.push(ChatItem::Error(
+                "Reasoning effort is only supported on Pluto 1.8 and M2.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        }
         self.reasoning_effort = effort;
         let _ = self.save_config();
         self.messages.push(ChatItem::ToolNote(format!(
             "effort: {} ({})",
             effort.display(),
             self.model_display()
+        )));
+        self.scroll_from_bottom = 0;
+    }
+
+    fn set_speed(&mut self, mode: SpeedMode) {
+        if !api::supports_speed_mode(&self.model) {
+            self.messages.push(ChatItem::Error(
+                "Speed mode is only supported on Pluto 1.8 Lite. Switch with /model Pluto 1.8 Lite"
+                    .to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        self.lite_speed_mode = mode;
+        let _ = self.save_config();
+        self.messages.push(ChatItem::ToolNote(format!(
+            "speed: {} (Pluto 1.8 Lite)",
+            mode.display()
         )));
         self.scroll_from_bottom = 0;
     }
@@ -476,7 +584,11 @@ impl App {
                 self.screen = Screen::FlyKey;
             }
             2 => {
-                self.reasoning_effort = self.reasoning_effort.toggled();
+                if api::supports_speed_mode(&self.model) {
+                    self.lite_speed_mode = self.lite_speed_mode.toggled();
+                } else {
+                    self.reasoning_effort = self.reasoning_effort.toggled();
+                }
             }
             3 => {
                 if self.fly_api_key.is_none() {
@@ -493,6 +605,10 @@ impl App {
             5 => self.web_fetch_enabled = !self.web_fetch_enabled,
             6 => self.bash_enabled = !self.bash_enabled,
             7 => self.settings_adjust(1),
+            8 => {
+                self.oneshot_settings_index = 0;
+                self.screen = Screen::OneshotSettings;
+            }
             _ => {}
         }
     }
@@ -501,7 +617,11 @@ impl App {
         self.settings_notice = None;
         match self.settings_index {
             2 => {
-                self.reasoning_effort = self.reasoning_effort.toggled();
+                if api::supports_speed_mode(&self.model) {
+                    self.lite_speed_mode = self.lite_speed_mode.toggled();
+                } else {
+                    self.reasoning_effort = self.reasoning_effort.toggled();
+                }
             }
             3 => {
                 if self.fly_api_key.is_some() {
@@ -530,6 +650,10 @@ impl App {
                 let next = (idx + dir).rem_euclid(len) as usize;
                 self.bash_timeout_secs = BASH_TIMEOUT_PRESETS[next];
             }
+            8 if dir > 0 => {
+                self.oneshot_settings_index = 0;
+                self.screen = Screen::OneshotSettings;
+            }
             _ => {}
         }
     }
@@ -542,13 +666,116 @@ impl App {
                 self.settings_notice = Some("Fly API key cleared".to_string());
             }
             2 => {
-                self.reasoning_effort = ReasoningEffort::High;
+                if api::supports_speed_mode(&self.model) {
+                    self.lite_speed_mode = SpeedMode::Fast;
+                } else {
+                    self.reasoning_effort = ReasoningEffort::High;
+                }
             }
             7 => {
                 self.bash_timeout_secs = None;
             }
             _ => {}
         }
+    }
+
+    pub fn oneshot_settings_count(&self) -> usize {
+        if self.oneshot_web_mode.is_enabled() {
+            5
+        } else {
+            4
+        }
+    }
+
+    pub fn oneshot_settings_move_up(&mut self) {
+        self.settings_notice = None;
+        let count = self.oneshot_settings_count();
+        if self.oneshot_settings_index == 0 {
+            self.oneshot_settings_index = count - 1;
+        } else {
+            self.oneshot_settings_index -= 1;
+        }
+    }
+
+    pub fn oneshot_settings_move_down(&mut self) {
+        self.settings_notice = None;
+        let count = self.oneshot_settings_count();
+        self.oneshot_settings_index = (self.oneshot_settings_index + 1) % count;
+    }
+
+    pub fn oneshot_settings_adjust(&mut self, dir: i32) {
+        self.settings_notice = None;
+        match self.oneshot_settings_index {
+            0 => {
+                let idx = MODELS
+                    .iter()
+                    .position(|m| m.id == self.oneshot_model)
+                    .unwrap_or(0) as i32;
+                let len = MODELS.len() as i32;
+                let next = (idx + dir).rem_euclid(len) as usize;
+                self.oneshot_model = MODELS[next].id.to_string();
+            }
+            1 => {
+                if api::supports_speed_mode(&self.oneshot_model) {
+                    self.oneshot_speed_mode = self.oneshot_speed_mode.toggled();
+                } else {
+                    self.oneshot_reasoning_effort = self.oneshot_reasoning_effort.toggled();
+                }
+            }
+            2 => {
+                let idx = ONESHOT_BASH_ROUND_PRESETS
+                    .iter()
+                    .position(|&v| v == self.oneshot_max_bash_rounds)
+                    .unwrap_or(0) as i32;
+                let len = ONESHOT_BASH_ROUND_PRESETS.len() as i32;
+                let next = (idx + dir).rem_euclid(len) as usize;
+                self.oneshot_max_bash_rounds = ONESHOT_BASH_ROUND_PRESETS[next];
+            }
+            3 => {
+                self.oneshot_web_mode = self.oneshot_web_mode.step(dir);
+                if !self.oneshot_web_mode.is_enabled() && self.oneshot_settings_index >= 4 {
+                    self.oneshot_settings_index = 3;
+                }
+            }
+            4 => {
+                let cur = self.oneshot_web_max_rounds as i32;
+                let next = (cur + dir).clamp(1, 20);
+                self.oneshot_web_max_rounds = next as u8;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn oneshot_settings_clear_selected(&mut self) {
+        self.settings_notice = None;
+        match self.oneshot_settings_index {
+            0 => {
+                self.oneshot_model = "pluto-1.8".to_string();
+            }
+            1 => {
+                if api::supports_speed_mode(&self.oneshot_model) {
+                    self.oneshot_speed_mode = SpeedMode::Fast;
+                } else {
+                    self.oneshot_reasoning_effort = ReasoningEffort::High;
+                }
+            }
+            2 => {
+                self.oneshot_max_bash_rounds = None;
+            }
+            3 => {
+                self.oneshot_web_mode = OneshotWebMode::Both;
+            }
+            4 => {
+                self.oneshot_web_max_rounds = 2;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn close_oneshot_settings(&mut self) {
+        let _ = self.save_config();
+        self.settings_notice = None;
+        self.screen = Screen::Settings;
     }
 
     pub fn cancel_key_prompt(&mut self) {
@@ -566,7 +793,7 @@ impl App {
             Screen::PlutoKey | Screen::FlyKey => {
                 self.screen = self.key_return_screen;
             }
-            Screen::Settings | Screen::Models | Screen::Chat => {}
+            Screen::Settings | Screen::OneshotSettings | Screen::Models | Screen::Chat => {}
         }
     }
 
@@ -740,6 +967,10 @@ impl App {
                 self.set_effort(self.reasoning_effort.toggled());
                 return;
             }
+            "/speed" => {
+                self.set_speed(self.lite_speed_mode.toggled());
+                return;
+            }
             "/key" => {
                 self.key_input.clear();
                 self.key_error = None;
@@ -776,7 +1007,7 @@ impl App {
                 self.select_model(spec.id, spec.display);
             } else {
                 self.messages.push(ChatItem::Error(format!(
-                    "Unknown model '{arg}'. Try: Pluto 1.8, M2"
+                    "Unknown model '{arg}'. Try: Pluto 1.8, Pluto 1.8 Lite, M2"
                 )));
                 self.scroll_from_bottom = 0;
             }
@@ -791,6 +1022,20 @@ impl App {
             } else {
                 self.messages.push(ChatItem::Error(format!(
                     "Unknown effort '{arg}'. Use: /effort low or /effort high"
+                )));
+                self.scroll_from_bottom = 0;
+            }
+            return;
+        }
+
+        // `/speed <fast|ultrafast>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/speed ") {
+            let arg = rest.trim();
+            if let Some(mode) = SpeedMode::parse(arg) {
+                self.set_speed(mode);
+            } else {
+                self.messages.push(ChatItem::Error(format!(
+                    "Unknown speed '{arg}'. Use: /speed fast or /speed ultrafast"
                 )));
                 self.scroll_from_bottom = 0;
             }
@@ -891,6 +1136,7 @@ impl App {
             self.api_key.clone(),
             self.model.clone(),
             self.reasoning_effort,
+            self.lite_speed_mode,
             self.api_history.clone(),
             self.bash_enabled,
             self.effective_web_search(),
@@ -997,9 +1243,6 @@ impl App {
                             self.messages.remove(idx);
                         }
                     }
-                }
-                if err.contains("(401)") {
-                    Config::remove();
                 }
                 self.messages.push(ChatItem::Error(err));
                 self.finish_stream();

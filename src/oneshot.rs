@@ -47,21 +47,25 @@ pub async fn run_oneshot(prompt: String) -> i32 {
         }
     };
 
-    let enable_web_search = cfg.web_search_enabled && cfg.fly_api_key.is_some();
+    let enable_web_search = cfg.oneshot_web_mode.uses_fly() && cfg.fly_api_key.is_some();
+    let enable_web_fetch = cfg.oneshot_web_mode.uses_fetch();
     let mut history: Vec<ApiMessage> = vec![ApiMessage::user(prompt)];
-    let mut web_searches_used: u8 = 0;
+    let mut bash_rounds_used: u32 = 0;
+    let mut web_rounds_used: u8 = 0;
+    let mut blocked_rounds: u8 = 0;
 
     loop {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _handle = api::stream_chat(
             client.clone(),
             cfg.api_key.clone(),
-            cfg.model.clone(),
-            cfg.reasoning_effort,
+            cfg.oneshot_model.clone(),
+            cfg.oneshot_reasoning_effort,
+            cfg.oneshot_speed_mode,
             history.clone(),
             true,
             enable_web_search,
-            cfg.web_fetch_enabled,
+            enable_web_fetch,
             true,
             tx,
         );
@@ -99,32 +103,59 @@ pub async fn run_oneshot(prompt: String) -> i32 {
             };
             history.push(ApiMessage::assistant_tool_calls(partial, calls.clone()));
 
+            let mut used_bash_this_turn = false;
+            let mut any_allowed = false;
+
             for call in calls {
                 let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
                     .unwrap_or(serde_json::Value::Null);
 
                 let output = match call.function.name.as_str() {
                     "bash" => {
-                        let cmd = args
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if cmd.is_empty() {
-                            "error: empty command".to_string()
+                        if let Some(max) = cfg.oneshot_max_bash_rounds {
+                            if bash_rounds_used >= max {
+                                format!(
+                                    "Bash round limit reached for oneshot (max {max}). Answer with the information already gathered."
+                                )
+                            } else {
+                                let cmd = args
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if cmd.is_empty() {
+                                    "error: empty command".to_string()
+                                } else {
+                                    used_bash_this_turn = true;
+                                    any_allowed = true;
+                                    tools::run_bash(cmd, cfg.bash_timeout_secs).await
+                                }
+                            }
                         } else {
-                            tools::run_bash(cmd, cfg.bash_timeout_secs).await
+                            let cmd = args
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if cmd.is_empty() {
+                                "error: empty command".to_string()
+                            } else {
+                                used_bash_this_turn = true;
+                                any_allowed = true;
+                                tools::run_bash(cmd, cfg.bash_timeout_secs).await
+                            }
                         }
                     }
                     "web_search" => {
                         if !enable_web_search {
-                            "error: web search is disabled or Fly API key is not configured."
+                            "error: web search is disabled for oneshot or Fly API key is not configured."
                                 .to_string()
-                        } else if web_searches_used >= cfg.web_search_max_per_turn {
+                        } else if web_rounds_used >= cfg.oneshot_web_max_rounds {
                             format!(
-                                "Web search limit reached for this turn (max {}). Answer with the information already gathered.",
-                                cfg.web_search_max_per_turn
+                                "Web round limit reached for oneshot (max {}). Answer with the information already gathered.",
+                                cfg.oneshot_web_max_rounds
                             )
                         } else {
                             let query = args
@@ -136,7 +167,8 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                             if query.is_empty() {
                                 "error: empty search query".to_string()
                             } else if let Some(fly_key) = cfg.fly_api_key.clone() {
-                                web_searches_used += 1;
+                                web_rounds_used += 1;
+                                any_allowed = true;
                                 match api::fly_search(client.clone(), fly_key, query).await {
                                     Ok(res) => res,
                                     Err(err) => format!("search error: {err}"),
@@ -147,8 +179,13 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                         }
                     }
                     "web_fetch" => {
-                        if !cfg.web_fetch_enabled {
-                            "error: web_fetch tool is disabled in settings.".to_string()
+                        if !enable_web_fetch {
+                            "error: web_fetch tool is disabled for oneshot.".to_string()
+                        } else if web_rounds_used >= cfg.oneshot_web_max_rounds {
+                            format!(
+                                "Web round limit reached for oneshot (max {}). Answer with the information already gathered.",
+                                cfg.oneshot_web_max_rounds
+                            )
                         } else {
                             let url = args
                                 .get("url")
@@ -159,6 +196,8 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                             if url.is_empty() {
                                 "error: empty URL".to_string()
                             } else {
+                                web_rounds_used += 1;
+                                any_allowed = true;
                                 tools::web_fetch(client.clone(), url).await
                             }
                         }
@@ -167,6 +206,19 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                 };
 
                 history.push(ApiMessage::tool_result(call.id, output));
+            }
+
+            if used_bash_this_turn {
+                bash_rounds_used += 1;
+            }
+            if any_allowed {
+                blocked_rounds = 0;
+            } else {
+                blocked_rounds += 1;
+                if blocked_rounds >= 3 {
+                    eprintln!("error: oneshot stopped after repeated tool-limit blocks.");
+                    return 1;
+                }
             }
             continue;
         }

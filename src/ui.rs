@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::api::MODELS;
+use crate::api::{self, MODELS, SpeedMode};
 use crate::app::{App, ChatItem, Screen};
 use crate::markdown;
 use crate::tools;
@@ -54,6 +54,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             "Get a Fly API key at https://wolkyen.com/fly-api and paste it below (Esc to cancel).",
         ),
         Screen::Settings => draw_settings(frame, app, area),
+        Screen::OneshotSettings => draw_oneshot_settings(frame, app, area),
         Screen::Models => draw_models(frame, app, area),
         Screen::Chat => draw_chat(frame, app, area),
     }
@@ -239,10 +240,25 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         None => ("not set".to_string(), off_style),
     };
 
-    let effort_val = (
-        format!("< {} >", app.reasoning_effort.display()),
-        val_style,
-    );
+    let model_opt_row = if api::supports_speed_mode(&app.model) {
+        let style = if no_color {
+            Style::default()
+        } else {
+            match app.lite_speed_mode {
+                SpeedMode::Fast => Style::default().fg(Color::Yellow),
+                SpeedMode::Ultrafast => Style::default().fg(Color::Magenta),
+            }
+        };
+        (
+            "1.8 Lite speed",
+            (format!("< {} >", app.lite_speed_mode.display()), style),
+        )
+    } else {
+        (
+            "Reasoning effort",
+            (format!("< {} >", app.reasoning_effort.display()), val_style),
+        )
+    };
 
     let search_val = if app.fly_api_key.is_none() {
         ("off (needs Fly key)".to_string(), off_style)
@@ -275,15 +291,35 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     };
     let bash_timeout_val = (format!("< {timeout_str} >"), val_style);
 
-    let rows: [(&str, (String, Style)); 8] = [
+    let oneshot_mode = if api::supports_speed_mode(&app.oneshot_model) {
+        app.oneshot_speed_mode.display()
+    } else {
+        app.oneshot_reasoning_effort.display()
+    };
+    let oneshot_bash = match app.oneshot_max_bash_rounds {
+        None => "∞".to_string(),
+        Some(n) => format!("{n}"),
+    };
+    let oneshot_summary = (
+        format!(
+            "{} · {} · bash {}  ›",
+            api::model_display_name(&app.oneshot_model),
+            oneshot_mode,
+            oneshot_bash
+        ),
+        val_style,
+    );
+
+    let rows: [(&str, (String, Style)); 9] = [
         ("Wolkyen API key", pluto_val),
         ("Fly API key", fly_val),
-        ("Reasoning effort", effort_val),
+        model_opt_row,
         ("Web search", search_val),
         ("Web search limit", search_limit_val),
         ("Web fetch tool", fetch_val),
         ("Bash tool", bash_val),
         ("Bash timeout", bash_timeout_val),
+        ("Oneshot settings", oneshot_summary),
     ];
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -293,7 +329,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::default());
 
     for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
-        if idx == 2 || idx == 3 || idx == 6 {
+        if idx == 2 || idx == 3 || idx == 6 || idx == 8 {
             lines.push(Line::default());
         }
         let selected = idx == app.settings_index;
@@ -326,6 +362,157 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             muted_style,
         )));
     }
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner_x,
+            y: area.y,
+            width: inner_w,
+            height: area.height,
+        },
+    );
+}
+
+fn draw_oneshot_settings(frame: &mut Frame, app: &App, area: Rect) {
+    let no_color = app.no_color;
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let title_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::LightBlue)
+            .add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let active_prefix_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+    };
+    let active_label_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::LightBlue)
+            .add_modifier(Modifier::BOLD)
+    };
+    let label_style = Style::default();
+    let muted_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let off_style = muted_style;
+    let val_style = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+
+    let rule = "─".repeat(inner_w as usize);
+
+    let model_val = (
+        format!("< {} >", api::model_display_name(&app.oneshot_model)),
+        val_style,
+    );
+
+    let second_row = if api::supports_speed_mode(&app.oneshot_model) {
+        let style = if no_color {
+            Style::default()
+        } else {
+            match app.oneshot_speed_mode {
+                SpeedMode::Fast => Style::default().fg(Color::Yellow),
+                SpeedMode::Ultrafast => Style::default().fg(Color::Magenta),
+            }
+        };
+        (
+            "Speed mode",
+            (format!("< {} >", app.oneshot_speed_mode.display()), style),
+        )
+    } else {
+        (
+            "Reasoning effort",
+            (
+                format!("< {} >", app.oneshot_reasoning_effort.display()),
+                val_style,
+            ),
+        )
+    };
+
+    let bash_rounds_str = match app.oneshot_max_bash_rounds {
+        None => "unlimited".to_string(),
+        Some(n) => format!("{n}"),
+    };
+    let bash_rounds_val = (format!("< {bash_rounds_str} >"), val_style);
+
+    let web_mode_val = if !app.oneshot_web_mode.is_enabled() {
+        ("< off >".to_string(), off_style)
+    } else if app.oneshot_web_mode.uses_fly() && app.fly_api_key.is_none() {
+        (
+            format!("< {} (needs Fly key) >", app.oneshot_web_mode.display()),
+            val_style,
+        )
+    } else {
+        (format!("< {} >", app.oneshot_web_mode.display()), val_style)
+    };
+
+    let mut rows: Vec<(&str, (String, Style))> = vec![
+        ("Model", model_val),
+        second_row,
+        ("Max bash rounds", bash_rounds_val),
+        ("Web search", web_mode_val),
+    ];
+
+    if app.oneshot_web_mode.is_enabled() {
+        rows.push((
+            "Web rounds",
+            (format!("< {} >", app.oneshot_web_max_rounds), val_style),
+        ));
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("Oneshot Settings", title_style)));
+    lines.push(Line::from(Span::styled(rule.clone(), bar_style)));
+    lines.push(Line::default());
+
+    for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
+        if idx == 2 || idx == 3 {
+            lines.push(Line::default());
+        }
+        let selected = idx == app.oneshot_settings_index;
+        let prefix = if selected {
+            Span::styled("> ", active_prefix_style)
+        } else {
+            Span::raw("  ")
+        };
+        let lstyle = if selected {
+            active_label_style
+        } else {
+            label_style
+        };
+        let padded_label = format!("{label:<22}");
+        lines.push(Line::from(vec![
+            prefix,
+            Span::styled(padded_label, lstyle),
+            Span::styled(val, vstyle),
+        ]));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(rule, bar_style)));
+    lines.push(Line::from(Span::styled(
+        "↑/↓ select · ←/→ or Enter change · Backspace reset · Esc back & save",
+        muted_style,
+    )));
 
     frame.render_widget(
         Paragraph::new(lines),
@@ -823,16 +1010,29 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 
-    // Minimal 1-line footer: active model + effort on the bottom-left, live real-time tok/s beside it to the right
+    // Minimal 1-line footer: active model + effort/speed on the bottom-left, live real-time tok/s beside it to the right
     let model_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::LightBlue)
     };
-    let effort_style = if no_color {
-        Style::default().add_modifier(Modifier::DIM)
+    let (mode_label, mode_style) = if api::supports_speed_mode(&app.model) {
+        let style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            match app.lite_speed_mode {
+                SpeedMode::Fast => Style::default().fg(Color::Yellow),
+                SpeedMode::Ultrafast => Style::default().fg(Color::Magenta),
+            }
+        };
+        (app.lite_speed_mode.display(), style)
     } else {
-        Style::default().fg(Color::Cyan)
+        let style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        (app.reasoning_effort.display(), style)
     };
     let sep_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
@@ -847,13 +1047,12 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let model_label = app.model_display();
-    let effort_label = app.reasoning_effort.display();
     let tps_text = format!("{:.1} tok/s", app.current_tps);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(model_label, model_style),
             Span::styled(" · ", sep_style),
-            Span::styled(effort_label, effort_style),
+            Span::styled(mode_label, mode_style),
             Span::raw("   "),
             Span::styled(tps_text, tps_style),
         ])),

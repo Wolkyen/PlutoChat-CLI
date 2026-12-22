@@ -59,6 +59,49 @@ impl ReasoningEffort {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedMode {
+    Fast,
+    Ultrafast,
+}
+
+impl Default for SpeedMode {
+    fn default() -> Self {
+        Self::Fast
+    }
+}
+
+impl SpeedMode {
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Ultrafast => "Ultrafast",
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "ultrafast" | "ultra" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Fast => Self::Ultrafast,
+            Self::Ultrafast => Self::Fast,
+        }
+    }
+}
+
 pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: "pluto-1.8",
@@ -66,11 +109,24 @@ pub const MODELS: &[ModelSpec] = &[
         aliases: &["pluto 1.8", "pluto-1.8", "pluto", "1.8"],
     },
     ModelSpec {
+        id: "pluto-1.8-lite",
+        display: "Pluto 1.8 Lite",
+        aliases: &["pluto 1.8 lite", "pluto-1.8-lite", "1.8 lite", "1.8-lite", "lite"],
+    },
+    ModelSpec {
         id: "minicom2",
         display: "M2",
         aliases: &["m2", "minico m2", "minicom2", "minico-m2"],
     },
 ];
+
+pub fn supports_reasoning_effort(model_id: &str) -> bool {
+    matches!(model_id, "pluto-1.8" | "minicom2")
+}
+
+pub fn supports_speed_mode(model_id: &str) -> bool {
+    model_id == "pluto-1.8-lite"
+}
 
 pub fn normalize_model(id: &str) -> String {
     let trimmed = id.trim();
@@ -169,7 +225,12 @@ struct ChatRequest {
     model: String,
     messages: Vec<ApiMessage>,
     stream: bool,
-    reasoning_effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ultrafast: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<serde_json::Value>>,
 }
@@ -446,6 +507,7 @@ pub fn stream_chat(
     api_key: String,
     model: String,
     reasoning_effort: ReasoningEffort,
+    speed_mode: SpeedMode,
     messages: Vec<ApiMessage>,
     enable_bash: bool,
     enable_web_search: bool,
@@ -454,11 +516,28 @@ pub fn stream_chat(
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let is_lite = supports_speed_mode(&model);
+        let (fast, ultrafast) = if is_lite {
+            match speed_mode {
+                SpeedMode::Fast => (Some(true), None),
+                SpeedMode::Ultrafast => (None, Some(true)),
+            }
+        } else {
+            (None, None)
+        };
+        let reasoning = if supports_reasoning_effort(&model) {
+            Some(reasoning_effort.as_api_str())
+        } else {
+            None
+        };
+
         let body = ChatRequest {
             model,
             messages,
             stream: true,
-            reasoning_effort: reasoning_effort.as_api_str(),
+            reasoning_effort: reasoning,
+            fast,
+            ultrafast,
             tools: build_tools(
                 enable_bash,
                 enable_web_search,
@@ -488,7 +567,16 @@ pub fn stream_chat(
             let detail = match code {
                 401 => "invalid or missing API key (401) — use /key to update".to_string(),
                 402 => "balance exhausted (402)".to_string(),
-                403 => "model unavailable or API key forbidden (403)".to_string(),
+                403 => {
+                    let text = resp.text().await.unwrap_or_default();
+                    if text.contains("pro_required") || text.to_lowercase().contains("wolkyen pro")
+                    {
+                        "Ultrafast mode requires Wolkyen Pro (403) — switch with /speed fast"
+                            .to_string()
+                    } else {
+                        "model unavailable or API key forbidden (403)".to_string()
+                    }
+                }
                 429 => "rate limit exceeded (20 RPM) — wait a moment and retry".to_string(),
                 502 => "Wolkyen backend temporarily offline (502)".to_string(),
                 _ => {

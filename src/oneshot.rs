@@ -81,6 +81,7 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                 StreamEvent::Content(chunk) => {
                     content.push_str(&chunk);
                 }
+                StreamEvent::Usage(_) => {}
                 StreamEvent::ToolCalls(calls) => {
                     pending_calls = Some(calls);
                     break;

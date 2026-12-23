@@ -1,11 +1,12 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::api::{self, MODELS, SpeedMode};
 use crate::app::{App, ChatItem, Screen};
+use crate::config::SpeedStatsMode;
 use crate::markdown;
 use crate::tools;
 
@@ -62,20 +63,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_key_prompt(frame: &mut Frame, app: &App, area: Rect, intro: &str) {
     let no_color = app.no_color;
+    let p = app.theme.palette();
     let prompt_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
     };
     let muted_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let err_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Red)
+        Style::default().fg(p.danger)
     };
 
     let intro_lines: Vec<Line> = markdown::wrap_plain_text(intro, area.width.max(1) as usize)
@@ -176,6 +178,7 @@ fn mask_key(key: &str) -> String {
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let no_color = app.no_color;
+    let p = app.theme.palette();
     let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
     let inner_x = area.x + pad_x;
@@ -183,48 +186,53 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let title_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
     };
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let active_prefix_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
     };
     let active_label_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
     };
     let label_style = Style::default();
     let muted_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let on_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Green)
+        Style::default().fg(p.ok)
     };
     let off_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let val_style = if no_color {
         Style::default()
     } else {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(p.secondary)
+    };
+    let theme_val_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
     };
     let notice_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(p.warn)
     };
 
     let rule = "─".repeat(inner_w as usize);
@@ -245,8 +253,8 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             Style::default()
         } else {
             match app.lite_speed_mode {
-                SpeedMode::Fast => Style::default().fg(Color::Yellow),
-                SpeedMode::Ultrafast => Style::default().fg(Color::Magenta),
+                SpeedMode::Fast => Style::default().fg(p.warn),
+                SpeedMode::Ultrafast => Style::default().fg(p.ultrafast),
             }
         };
         (
@@ -290,6 +298,16 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         Some(s) => tools::format_duration(s),
     };
     let bash_timeout_val = (format!("< {timeout_str} >"), val_style);
+    let theme_val = (format!("< {} >", app.theme.display()), theme_val_style);
+    let speed_stats_val = (
+        format!("< {} >", app.speed_stats_mode.display()),
+        val_style,
+    );
+    let cost_calc_val = if app.cost_calculator_enabled {
+        ("on".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
 
     let oneshot_mode = if api::supports_speed_mode(&app.oneshot_model) {
         app.oneshot_speed_mode.display()
@@ -310,7 +328,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         val_style,
     );
 
-    let rows: [(&str, (String, Style)); 9] = [
+    let rows: [(&str, (String, Style)); 12] = [
         ("Wolkyen API key", pluto_val),
         ("Fly API key", fly_val),
         model_opt_row,
@@ -319,6 +337,9 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         ("Web fetch tool", fetch_val),
         ("Bash tool", bash_val),
         ("Bash timeout", bash_timeout_val),
+        ("Theme", theme_val),
+        ("Speed stats", speed_stats_val),
+        ("API cost calculator", cost_calc_val),
         ("Oneshot settings", oneshot_summary),
     ];
 
@@ -329,7 +350,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::default());
 
     for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
-        if idx == 2 || idx == 3 || idx == 6 || idx == 8 {
+        if idx == 2 || idx == 3 || idx == 6 || idx == 8 || idx == 11 {
             lines.push(Line::default());
         }
         let selected = idx == app.settings_index;
@@ -376,6 +397,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_oneshot_settings(frame: &mut Frame, app: &App, area: Rect) {
     let no_color = app.no_color;
+    let p = app.theme.palette();
     let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
     let inner_x = area.x + pad_x;
@@ -384,37 +406,37 @@ fn draw_oneshot_settings(frame: &mut Frame, app: &App, area: Rect) {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
-            .fg(Color::LightBlue)
+            .fg(p.accent)
             .add_modifier(Modifier::BOLD)
     };
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let active_prefix_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
     };
     let active_label_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
-            .fg(Color::LightBlue)
+            .fg(p.accent)
             .add_modifier(Modifier::BOLD)
     };
     let label_style = Style::default();
     let muted_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let off_style = muted_style;
     let val_style = if no_color {
         Style::default()
     } else {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(p.secondary)
     };
 
     let rule = "─".repeat(inner_w as usize);
@@ -429,8 +451,8 @@ fn draw_oneshot_settings(frame: &mut Frame, app: &App, area: Rect) {
             Style::default()
         } else {
             match app.oneshot_speed_mode {
-                SpeedMode::Fast => Style::default().fg(Color::Yellow),
-                SpeedMode::Ultrafast => Style::default().fg(Color::Magenta),
+                SpeedMode::Fast => Style::default().fg(p.warn),
+                SpeedMode::Ultrafast => Style::default().fg(p.ultrafast),
             }
         };
         (
@@ -527,6 +549,7 @@ fn draw_oneshot_settings(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_models(frame: &mut Frame, app: &App, area: Rect) {
     let no_color = app.no_color;
+    let p = app.theme.palette();
     let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
     let inner_x = area.x + pad_x;
@@ -534,32 +557,32 @@ fn draw_models(frame: &mut Frame, app: &App, area: Rect) {
     let title_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
     };
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let active_prefix_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
     };
     let active_label_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
     };
     let muted_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let current_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Green)
+        Style::default().fg(p.ok)
     };
 
     let rule = "─".repeat(inner_w as usize);
@@ -622,6 +645,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let no_color = app.no_color;
+    let p = app.theme.palette();
     let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).max(4);
     let inner_x = area.x + pad_x;
@@ -703,7 +727,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let title_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue)
+        Style::default().fg(p.accent)
     };
 
     lines.push(Line::default());
@@ -723,18 +747,18 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC)
     } else {
         Style::default()
-            .fg(Color::DarkGray)
+            .fg(p.muted)
             .add_modifier(Modifier::ITALIC)
     };
     let marker_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let err_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Red)
+        Style::default().fg(p.danger)
     };
 
     for (idx, item) in app.messages.iter().enumerate() {
@@ -744,6 +768,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
                     text,
                     inner_w as usize,
                     no_color,
+                    &p,
                 ));
                 lines.push(Line::default());
             }
@@ -761,6 +786,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
                         text,
                         inner_w as usize,
                         no_color,
+                        &p,
                     ));
                     lines.push(Line::default());
                 }
@@ -807,7 +833,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let rule = "─".repeat(inner_w as usize);
 
@@ -816,18 +842,18 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         let sel_prefix = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+            Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
         };
         let sel_cmd = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
         };
         let cmd_style = Style::default();
         let desc_style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(p.muted)
         };
 
         let visible_rows = (slash_h as usize).saturating_sub(1);
@@ -877,22 +903,22 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         let label_style = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
         };
         let allow_style = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+            Style::default().fg(p.ok).add_modifier(Modifier::BOLD)
         };
         let deny_style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
         } else {
-            Style::default().fg(Color::Red)
+            Style::default().fg(p.danger)
         };
         let hint_style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(p.muted)
         };
 
         let mut cmd_render: Vec<Line> = wrapped_cmd
@@ -958,7 +984,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         let prompt_style = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+            Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
         };
 
         let input_scroll = if wrapped.cursor_row >= visible_input_lines {
@@ -1010,19 +1036,19 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 
-    // Minimal 1-line footer: active model + effort/speed on the bottom-left, live real-time tok/s beside it to the right
+    // Minimal 1-line footer: active model + effort/speed + tok/s on bottom-left, session cost on bottom-right
     let model_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue)
+        Style::default().fg(p.accent)
     };
     let (mode_label, mode_style) = if api::supports_speed_mode(&app.model) {
         let style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
         } else {
             match app.lite_speed_mode {
-                SpeedMode::Fast => Style::default().fg(Color::Yellow),
-                SpeedMode::Ultrafast => Style::default().fg(Color::Magenta),
+                SpeedMode::Fast => Style::default().fg(p.warn),
+                SpeedMode::Ultrafast => Style::default().fg(p.ultrafast),
             }
         };
         (app.lite_speed_mode.display(), style)
@@ -1030,34 +1056,97 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         let style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
         } else {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(p.secondary)
         };
         (app.reasoning_effort.display(), style)
     };
     let sep_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let tps_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else if app.is_streaming {
-        Style::default().fg(Color::Gray)
+        Style::default().fg(p.subtle)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let model_label = app.model_display();
     let tps_text = format!("{:.1} tok/s", app.current_tps);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(model_label, model_style),
-            Span::styled(" · ", sep_style),
-            Span::styled(mode_label, mode_style),
-            Span::raw("   "),
-            Span::styled(tps_text, tps_style),
-        ])),
-        footer_area,
-    );
+    let mut left_spans = vec![
+        Span::styled(model_label.clone(), model_style),
+        Span::styled(" · ", sep_style),
+        Span::styled(mode_label, mode_style),
+        Span::raw("   "),
+        Span::styled(tps_text.clone(), tps_style),
+    ];
+    let mut left_len =
+        model_label.chars().count() + 3 + mode_label.chars().count() + 3 + tps_text.chars().count();
+
+    let show_cost = app.cost_calculator_enabled;
+    let total_cost = app.total_cost_usd();
+    let cost_text = format_cost_usd(total_cost);
+    let cost_len = if show_cost {
+        cost_text.chars().count()
+    } else {
+        0
+    };
+    let cost_reserve = if show_cost { 2 + cost_len } else { 0 };
+    let cost_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else if total_cost > 0.0 {
+        Style::default().fg(p.subtle)
+    } else {
+        Style::default().fg(p.muted)
+    };
+
+    if app.speed_stats_mode == SpeedStatsMode::Advanced {
+        let top_str = app
+            .last_top_tps
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "--".to_string());
+        let low_str = app
+            .last_low_tps
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "--".to_string());
+        let adv_len = 3 + 4 + top_str.chars().count() + 3 + 4 + low_str.chars().count();
+        if left_len + adv_len + cost_reserve <= footer_area.width as usize {
+            let stat_num_style = if no_color {
+                Style::default().add_modifier(Modifier::DIM)
+            } else {
+                Style::default().fg(p.subtle)
+            };
+            left_spans.extend([
+                Span::styled(" · ", sep_style),
+                Span::styled("top ", sep_style),
+                Span::styled(top_str, stat_num_style),
+                Span::styled(" · ", sep_style),
+                Span::styled("low ", sep_style),
+                Span::styled(low_str, stat_num_style),
+            ]);
+            left_len += adv_len;
+        }
+    }
+
+    let fw = footer_area.width as usize;
+    if show_cost && fw >= left_len + 2 + cost_len {
+        let gap = fw - left_len - cost_len;
+        left_spans.push(Span::raw(" ".repeat(gap)));
+        left_spans.push(Span::styled(cost_text, cost_style));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), footer_area);
+}
+
+fn format_cost_usd(cost: f64) -> String {
+    if cost <= 0.0 {
+        "0.00$".to_string()
+    } else if cost < 0.01 {
+        format!("{cost:.4}$")
+    } else {
+        format!("{cost:.2}$")
+    }
 }
 
 fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1065,6 +1154,7 @@ fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     let no_color = app.no_color;
+    let p = app.theme.palette();
     let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
     let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
     let inner_x = area.x + pad_x;
@@ -1072,27 +1162,27 @@ fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     let title_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
     };
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
     let allow_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        Style::default().fg(p.ok).add_modifier(Modifier::BOLD)
     };
     let deny_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::Red)
+        Style::default().fg(p.danger)
     };
     let muted_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(p.muted)
     };
 
     let chunks = Layout::default()

@@ -4,9 +4,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::api::{self, ApiMessage, MODELS, ReasoningEffort, SpeedMode, StreamEvent, ToolCall};
-use crate::config::{Config, OneshotWebMode};
+use crate::api::{
+    self, ApiMessage, MODELS, ReasoningEffort, SpeedMode, StreamEvent, StreamUsage, ToolCall,
+};
+use crate::config::{Config, OneshotWebMode, SpeedStatsMode};
 use crate::input::TextInput;
+use crate::theme::ThemeId;
 use crate::tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +73,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/exit", desc: "Exit PlutoChat", needs_arg: false },
 ];
 
-pub const SETTINGS_COUNT: usize = 9;
+pub const SETTINGS_COUNT: usize = 12;
 
 const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     None,
@@ -109,6 +112,9 @@ pub struct App {
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
     pub web_fetch_enabled: bool,
+    pub theme: ThemeId,
+    pub speed_stats_mode: SpeedStatsMode,
+    pub cost_calculator_enabled: bool,
     pub oneshot_model: String,
     pub oneshot_reasoning_effort: ReasoningEffort,
     pub oneshot_speed_mode: SpeedMode,
@@ -156,6 +162,18 @@ pub struct App {
     token_samples: VecDeque<(Instant, f64)>,
     total_stream_tokens: f64,
     pub current_tps: f64,
+    stream_top_tps: Option<f64>,
+    stream_low_tps: Option<f64>,
+    pub last_top_tps: Option<f64>,
+    pub last_low_tps: Option<f64>,
+
+    // Session cost tracking based on wolkyen.com/docs/wolkyen-api rates
+    session_cost_usd: f64,
+    active_req_model: String,
+    active_req_speed: SpeedMode,
+    active_input_tokens: u64,
+    active_output_chars: usize,
+    active_usage: Option<StreamUsage>,
 
     pub no_color: bool,
     pub should_quit: bool,
@@ -199,7 +217,7 @@ impl App {
             screen,
             api_key: cfg.api_key,
             fly_api_key: cfg.fly_api_key,
-            model: cfg.model,
+            model: cfg.model.clone(),
             reasoning_effort: cfg.reasoning_effort,
             lite_speed_mode: cfg.lite_speed_mode,
             bash_enabled: cfg.bash_enabled,
@@ -207,6 +225,9 @@ impl App {
             web_search_enabled: cfg.web_search_enabled,
             web_search_max_per_turn: cfg.web_search_max_per_turn,
             web_fetch_enabled: cfg.web_fetch_enabled,
+            theme: cfg.theme,
+            speed_stats_mode: cfg.speed_stats_mode,
+            cost_calculator_enabled: cfg.cost_calculator_enabled,
             oneshot_model: cfg.oneshot_model,
             oneshot_reasoning_effort: cfg.oneshot_reasoning_effort,
             oneshot_speed_mode: cfg.oneshot_speed_mode,
@@ -252,6 +273,17 @@ impl App {
             token_samples: VecDeque::new(),
             total_stream_tokens: 0.0,
             current_tps: 0.0,
+            stream_top_tps: None,
+            stream_low_tps: None,
+            last_top_tps: None,
+            last_low_tps: None,
+
+            session_cost_usd: 0.0,
+            active_req_model: cfg.model.clone(),
+            active_req_speed: cfg.lite_speed_mode,
+            active_input_tokens: 0,
+            active_output_chars: 0,
+            active_usage: None,
 
             no_color,
             should_quit: false,
@@ -281,6 +313,9 @@ impl App {
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn,
             web_fetch_enabled: self.web_fetch_enabled,
+            theme: self.theme,
+            speed_stats_mode: self.speed_stats_mode,
+            cost_calculator_enabled: self.cost_calculator_enabled,
             oneshot_model: self.oneshot_model.clone(),
             oneshot_reasoning_effort: self.oneshot_reasoning_effort,
             oneshot_speed_mode: self.oneshot_speed_mode,
@@ -605,7 +640,10 @@ impl App {
             5 => self.web_fetch_enabled = !self.web_fetch_enabled,
             6 => self.bash_enabled = !self.bash_enabled,
             7 => self.settings_adjust(1),
-            8 => {
+            8 => self.theme = self.theme.step(1),
+            9 => self.speed_stats_mode = self.speed_stats_mode.toggled(),
+            10 => self.cost_calculator_enabled = !self.cost_calculator_enabled,
+            11 => {
                 self.oneshot_settings_index = 0;
                 self.screen = Screen::OneshotSettings;
             }
@@ -650,7 +688,16 @@ impl App {
                 let next = (idx + dir).rem_euclid(len) as usize;
                 self.bash_timeout_secs = BASH_TIMEOUT_PRESETS[next];
             }
-            8 if dir > 0 => {
+            8 => {
+                self.theme = self.theme.step(dir);
+            }
+            9 => {
+                self.speed_stats_mode = self.speed_stats_mode.toggled();
+            }
+            10 => {
+                self.cost_calculator_enabled = !self.cost_calculator_enabled;
+            }
+            11 if dir > 0 => {
                 self.oneshot_settings_index = 0;
                 self.screen = Screen::OneshotSettings;
             }
@@ -674,6 +721,15 @@ impl App {
             }
             7 => {
                 self.bash_timeout_secs = None;
+            }
+            8 => {
+                self.theme = ThemeId::default();
+            }
+            9 => {
+                self.speed_stats_mode = SpeedStatsMode::default();
+            }
+            10 => {
+                self.cost_calculator_enabled = true;
             }
             _ => {}
         }
@@ -802,6 +858,14 @@ impl App {
         self.api_history.clear();
         self.scroll_from_bottom = 0;
         self.current_tps = 0.0;
+        self.stream_top_tps = None;
+        self.stream_low_tps = None;
+        self.last_top_tps = None;
+        self.last_low_tps = None;
+        self.session_cost_usd = 0.0;
+        self.active_input_tokens = 0;
+        self.active_output_chars = 0;
+        self.active_usage = None;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1130,6 +1194,14 @@ impl App {
         self.token_samples.clear();
         self.total_stream_tokens = 0.0;
         self.current_tps = 0.0;
+        self.stream_top_tps = None;
+        self.stream_low_tps = None;
+
+        self.active_req_model = self.model.clone();
+        self.active_req_speed = self.lite_speed_mode;
+        self.active_input_tokens = estimate_history_tokens(&self.api_history);
+        self.active_output_chars = 0;
+        self.active_usage = None;
 
         let handle = api::stream_chat(
             self.http.clone(),
@@ -1181,7 +1253,7 @@ impl App {
                     }
                 }
             }
-            self.finish_stream();
+            self.finish_stream(false, false);
         }
         self.tool_status = None;
     }
@@ -1196,10 +1268,12 @@ impl App {
                 if self.thinking_started.is_none() {
                     self.thinking_started = Some(Instant::now());
                 }
+                self.active_output_chars += chunk.chars().count();
                 self.record_tokens(&chunk);
             }
             StreamEvent::Content(chunk) => {
                 self.is_thinking = false;
+                self.active_output_chars += chunk.chars().count();
                 self.record_tokens(&chunk);
                 if let Some(idx) = self.active_assistant_idx {
                     if let Some(ChatItem::Assistant(s)) = self.messages.get_mut(idx) {
@@ -1207,7 +1281,14 @@ impl App {
                     }
                 }
             }
+            StreamEvent::Usage(usage) => {
+                self.active_usage = Some(usage);
+            }
             StreamEvent::ToolCalls(calls) => {
+                for tc in &calls {
+                    self.active_output_chars +=
+                        tc.function.name.chars().count() + tc.function.arguments.chars().count();
+                }
                 let mut partial_text: Option<String> = None;
                 if let Some(idx) = self.active_assistant_idx {
                     if let Some(ChatItem::Assistant(s)) = self.messages.get(idx) {
@@ -1218,7 +1299,7 @@ impl App {
                         }
                     }
                 }
-                self.finish_stream();
+                self.finish_stream(false, true);
                 self.api_history
                     .push(ApiMessage::assistant_tool_calls(partial_text, calls.clone()));
                 self.tool_queue.extend(calls);
@@ -1234,7 +1315,7 @@ impl App {
                         }
                     }
                 }
-                self.finish_stream();
+                self.finish_stream(true, true);
             }
             StreamEvent::Error(err) => {
                 if let Some(idx) = self.active_assistant_idx {
@@ -1245,7 +1326,7 @@ impl App {
                     }
                 }
                 self.messages.push(ChatItem::Error(err));
-                self.finish_stream();
+                self.finish_stream(false, false);
             }
         }
     }
@@ -1472,7 +1553,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         if self.is_streaming {
-            self.recompute_tps();
+            self.recompute_tps(false);
         }
     }
 
@@ -1496,10 +1577,10 @@ impl App {
         let est = (chunk.chars().count() as f64 / 4.0).max(1.0);
         self.total_stream_tokens += est;
         self.token_samples.push_back((now, est));
-        self.recompute_tps();
+        self.recompute_tps(true);
     }
 
-    fn recompute_tps(&mut self) {
+    fn recompute_tps(&mut self, from_chunk: bool) {
         let now = Instant::now();
         let window = Duration::from_millis(1500);
         while let Some(&(ts, _)) = self.token_samples.front() {
@@ -1515,7 +1596,9 @@ impl App {
             let span = now.duration_since(oldest).as_secs_f64();
             let sum: f64 = self.token_samples.iter().map(|(_, n)| *n).sum();
             if span >= 0.15 {
-                self.current_tps = sum / span;
+                let tps = sum / span;
+                self.current_tps = tps;
+                self.record_tps_extremes(tps, from_chunk);
                 return;
             }
         }
@@ -1523,21 +1606,102 @@ impl App {
         if let Some(start) = self.stream_started {
             let elapsed = now.duration_since(start).as_secs_f64();
             if elapsed >= 0.05 && self.total_stream_tokens > 0.0 {
-                self.current_tps = self.total_stream_tokens / elapsed;
+                let tps = self.total_stream_tokens / elapsed;
+                self.current_tps = tps;
+                self.record_tps_extremes(tps, from_chunk);
             } else if self.token_samples.is_empty() {
                 self.current_tps = 0.0;
             }
         }
     }
 
-    fn finish_stream(&mut self) {
+    fn record_tps_extremes(&mut self, tps: f64, from_chunk: bool) {
+        if tps <= 0.0 || !tps.is_finite() {
+            return;
+        }
+        // Always track the exact highest realtime tok/s value shown to the user.
+        self.stream_top_tps = Some(match self.stream_top_tps {
+            Some(prev) => prev.max(tps),
+            None => tps,
+        });
+        // Track lowest active streaming rate on chunk arrivals so idle gaps don't drag it down.
+        if from_chunk {
+            self.stream_low_tps = Some(match self.stream_low_tps {
+                Some(prev) => prev.min(tps),
+                None => tps,
+            });
+        }
+    }
+
+    fn active_turn_cost_usd(&self) -> f64 {
+        let (in_tok, out_tok) = if let Some(u) = self.active_usage {
+            let prompt = if u.prompt_tokens > 0 {
+                u.prompt_tokens
+            } else {
+                self.active_input_tokens
+            };
+            let completion = if u.completion_tokens > 0 {
+                u.completion_tokens
+            } else {
+                (self.active_output_chars as f64 / 4.0).ceil() as u64
+            };
+            (prompt, completion)
+        } else {
+            let out_est = (self.active_output_chars as f64 / 4.0).ceil() as u64;
+            (self.active_input_tokens, out_est)
+        };
+        api::request_cost_usd(&self.active_req_model, self.active_req_speed, in_tok, out_tok)
+    }
+
+    pub fn total_cost_usd(&self) -> f64 {
+        if self.is_streaming {
+            self.session_cost_usd + self.active_turn_cost_usd()
+        } else {
+            self.session_cost_usd
+        }
+    }
+
+    fn finish_stream(&mut self, finalize_stats: bool, commit_cost: bool) {
+        if commit_cost {
+            self.session_cost_usd += self.active_turn_cost_usd();
+        }
+        if finalize_stats {
+            if let (Some(top), Some(low)) = (self.stream_top_tps, self.stream_low_tps) {
+                self.last_top_tps = Some(top);
+                self.last_low_tps = Some(low);
+            } else if self.current_tps > 0.0 {
+                self.last_top_tps = Some(self.current_tps);
+                self.last_low_tps = Some(self.current_tps);
+            }
+        }
         self.is_streaming = false;
         self.is_thinking = false;
         self.thinking_started = None;
         self.active_assistant_idx = None;
         self.active_task = None;
         self.token_samples.clear();
+        self.stream_top_tps = None;
+        self.stream_low_tps = None;
+        self.active_input_tokens = 0;
+        self.active_output_chars = 0;
+        self.active_usage = None;
     }
+}
+
+fn estimate_history_tokens(messages: &[ApiMessage]) -> u64 {
+    let mut chars: usize = 0;
+    for msg in messages {
+        chars += 16; // role + framing overhead estimate
+        if let Some(content) = &msg.content {
+            chars += content.chars().count();
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for tc in calls {
+                chars += tc.function.name.chars().count() + tc.function.arguments.chars().count();
+            }
+        }
+    }
+    (chars as f64 / 4.0).ceil() as u64
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {

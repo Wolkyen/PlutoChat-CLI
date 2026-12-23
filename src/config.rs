@@ -10,8 +10,52 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{self, ReasoningEffort, SpeedMode};
+use crate::theme::ThemeId;
 
 const ENC_PREFIX: &str = "enc:v1:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedStatsMode {
+    Simple,
+    Advanced,
+}
+
+impl Default for SpeedStatsMode {
+    fn default() -> Self {
+        Self::Simple
+    }
+}
+
+impl SpeedStatsMode {
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::Advanced => "advanced",
+        }
+    }
+
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Simple => "Simple",
+            Self::Advanced => "Advanced",
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "simple" => Some(Self::Simple),
+            "advanced" => Some(Self::Advanced),
+            _ => None,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Simple => Self::Advanced,
+            Self::Advanced => Self::Simple,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OneshotWebMode {
@@ -102,6 +146,9 @@ pub struct Config {
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
     pub web_fetch_enabled: bool,
+    pub theme: ThemeId,
+    pub speed_stats_mode: SpeedStatsMode,
+    pub cost_calculator_enabled: bool,
     // Oneshot-specific settings
     pub oneshot_model: String,
     pub oneshot_reasoning_effort: ReasoningEffort,
@@ -125,6 +172,9 @@ impl Default for Config {
             web_search_enabled: true,
             web_search_max_per_turn: 2,
             web_fetch_enabled: true,
+            theme: ThemeId::default(),
+            speed_stats_mode: SpeedStatsMode::default(),
+            cost_calculator_enabled: true,
             oneshot_model: default_model(),
             oneshot_reasoning_effort: ReasoningEffort::High,
             oneshot_speed_mode: SpeedMode::Fast,
@@ -165,6 +215,12 @@ struct StoredConfig {
     web_search_max_per_turn: u8,
     #[serde(default = "default_true")]
     web_fetch_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed_stats_mode: Option<String>,
+    #[serde(default = "default_true")]
+    cost_calculator_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oneshot_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +288,16 @@ impl Config {
             .as_deref()
             .and_then(SpeedMode::parse)
             .unwrap_or_default();
+        let theme = stored
+            .theme
+            .as_deref()
+            .and_then(ThemeId::parse)
+            .unwrap_or_default();
+        let speed_stats_mode = stored
+            .speed_stats_mode
+            .as_deref()
+            .and_then(SpeedStatsMode::parse)
+            .unwrap_or_default();
 
         let oneshot_model = stored
             .oneshot_model
@@ -269,6 +335,9 @@ impl Config {
             web_search_enabled: stored.web_search_enabled,
             web_search_max_per_turn: stored.web_search_max_per_turn.max(1),
             web_fetch_enabled: stored.web_fetch_enabled,
+            theme,
+            speed_stats_mode,
+            cost_calculator_enabled: stored.cost_calculator_enabled,
             oneshot_model,
             oneshot_reasoning_effort,
             oneshot_speed_mode,
@@ -315,6 +384,9 @@ impl Config {
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn.max(1),
             web_fetch_enabled: self.web_fetch_enabled,
+            theme: Some(self.theme.as_config_str().to_string()),
+            speed_stats_mode: Some(self.speed_stats_mode.as_config_str().to_string()),
+            cost_calculator_enabled: self.cost_calculator_enabled,
             oneshot_model: Some(api::normalize_model(&self.oneshot_model)),
             oneshot_reasoning_effort: Some(self.oneshot_reasoning_effort.as_api_str().to_string()),
             oneshot_speed_mode: Some(self.oneshot_speed_mode.as_config_str().to_string()),

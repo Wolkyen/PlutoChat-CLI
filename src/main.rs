@@ -4,6 +4,7 @@ mod config;
 mod input;
 mod markdown;
 mod oneshot;
+mod theme;
 mod tools;
 mod ui;
 mod update;

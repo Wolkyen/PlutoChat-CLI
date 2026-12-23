@@ -128,6 +128,30 @@ pub fn supports_speed_mode(model_id: &str) -> bool {
     model_id == "pluto-1.8-lite"
 }
 
+/// Per-1M-token API pricing (input, output) in USD from wolkyen.com/docs/wolkyen-api.
+pub fn model_rates_usd_per_m(model_id: &str, speed_mode: SpeedMode) -> (f64, f64) {
+    match model_id {
+        "pluto-1.8" => (0.80, 1.20),
+        "pluto-1.8-lite" => match speed_mode {
+            SpeedMode::Fast => (0.735, 1.176),
+            SpeedMode::Ultrafast => (0.98, 1.568),
+        },
+        "minicom2" => (0.28, 0.448),
+        _ => (0.80, 1.20),
+    }
+}
+
+/// Request cost in USD from input/output token counts using wolkyen.com/docs/wolkyen-api rates.
+pub fn request_cost_usd(
+    model_id: &str,
+    speed_mode: SpeedMode,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> f64 {
+    let (in_per_m, out_per_m) = model_rates_usd_per_m(model_id, speed_mode);
+    (input_tokens as f64 * in_per_m + output_tokens as f64 * out_per_m) / 1_000_000.0
+}
+
 pub fn normalize_model(id: &str) -> String {
     let trimmed = id.trim();
     if let Some(spec) = MODELS.iter().find(|m| m.id == trimmed) {
@@ -235,10 +259,20 @@ struct ChatRequest {
     tools: Option<Vec<serde_json::Value>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct StreamUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<StreamUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,6 +313,7 @@ struct StreamToolCallFnDelta {
 pub enum StreamEvent {
     Reasoning(String),
     Content(String),
+    Usage(StreamUsage),
     ToolCalls(Vec<ToolCall>),
     Done,
     Error(String),
@@ -631,6 +666,11 @@ pub fn stream_chat(
                 }
 
                 if let Ok(chunk) = serde_json::from_str::<StreamChunk>(payload) {
+                    if let Some(usage) = chunk.usage {
+                        if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                            let _ = tx.send(StreamEvent::Usage(usage));
+                        }
+                    }
                     if let Some(choice) = chunk.choices.into_iter().next() {
                         if let Some(reasoning) = choice.delta.reasoning_content {
                             if !reasoning.is_empty() {

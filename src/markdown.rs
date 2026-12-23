@@ -1,18 +1,25 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
-/// Render a user message in blue with `> ` prefix and 2-space hanging indent.
-pub fn render_user_message(text: &str, width: usize, no_color: bool) -> Vec<Line<'static>> {
+use crate::theme::ThemePalette;
+
+/// Render a user message in the theme accent color with `> ` prefix and 2-space hanging indent.
+pub fn render_user_message(
+    text: &str,
+    width: usize,
+    no_color: bool,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
     let style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::LightBlue)
+        Style::default().fg(palette.accent)
     };
     let prefix_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+        Style::default().fg(palette.primary).add_modifier(Modifier::BOLD)
     };
 
     let content_w = width.saturating_sub(2).max(1);
@@ -42,22 +49,27 @@ pub fn render_user_message(text: &str, width: usize, no_color: bool) -> Vec<Line
 /// Render an assistant message in default terminal text color with subtle
 /// inline markdown (bold, italic, inline code, headings, fenced code blocks)
 /// and a clean `✦ ` marker on the first line.
-pub fn render_assistant_message(text: &str, width: usize, no_color: bool) -> Vec<Line<'static>> {
+pub fn render_assistant_message(
+    text: &str,
+    width: usize,
+    no_color: bool,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
     let content_w = width.saturating_sub(2).max(1);
     let marker_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(palette.muted)
     };
     let code_style = if no_color {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
-        Style::default().fg(Color::Gray).add_modifier(Modifier::DIM)
+        Style::default().fg(palette.subtle).add_modifier(Modifier::DIM)
     };
     let fence_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(palette.muted)
     };
 
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -103,7 +115,7 @@ pub fn render_assistant_message(text: &str, width: usize, no_color: bool) -> Vec
             (raw_line, Style::default())
         };
 
-        let spans = parse_inline_markdown(line_text, base_style, no_color);
+        let spans = parse_inline_markdown(line_text, base_style, no_color, palette);
         let wrapped = wrap_styled_spans(spans, content_w);
 
         for line_spans in wrapped {
@@ -142,7 +154,12 @@ fn strip_heading(s: &str) -> Option<&str> {
     None
 }
 
-fn parse_inline_markdown(text: &str, base: Style, no_color: bool) -> Vec<Span<'static>> {
+fn parse_inline_markdown(
+    text: &str,
+    base: Style,
+    no_color: bool,
+    palette: &ThemePalette,
+) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -152,7 +169,7 @@ fn parse_inline_markdown(text: &str, base: Style, no_color: bool) -> Vec<Span<'s
     let code_style = if no_color {
         base.add_modifier(Modifier::UNDERLINED)
     } else {
-        base.fg(Color::Cyan)
+        base.fg(palette.secondary)
     };
 
     while i < len {

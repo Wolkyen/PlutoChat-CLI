@@ -1,6 +1,6 @@
 [package]
 name = "plutochat"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 authors = ["Wolkyen <https://wolkyen.com>"]
 description = "Minimalist, ultra-lightweight terminal client for Wolkyen Pluto 1.8"

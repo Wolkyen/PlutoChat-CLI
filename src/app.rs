@@ -164,6 +164,8 @@ pub struct App {
     pub current_tps: f64,
     stream_top_tps: Option<f64>,
     stream_low_tps: Option<f64>,
+    turn_top_tps: Option<f64>,
+    turn_low_tps: Option<f64>,
     pub last_top_tps: Option<f64>,
     pub last_low_tps: Option<f64>,
 
@@ -275,6 +277,8 @@ impl App {
             current_tps: 0.0,
             stream_top_tps: None,
             stream_low_tps: None,
+            turn_top_tps: None,
+            turn_low_tps: None,
             last_top_tps: None,
             last_low_tps: None,
 
@@ -860,6 +864,8 @@ impl App {
         self.current_tps = 0.0;
         self.stream_top_tps = None;
         self.stream_low_tps = None;
+        self.turn_top_tps = None;
+        self.turn_low_tps = None;
         self.last_top_tps = None;
         self.last_low_tps = None;
         self.session_cost_usd = 0.0;
@@ -1163,6 +1169,8 @@ impl App {
         self.api_history.push(ApiMessage::user(clean));
         self.scroll_from_bottom = 0;
         self.web_searches_this_turn = 0;
+        self.turn_top_tps = None;
+        self.turn_low_tps = None;
 
         self.start_assistant_turn();
     }
@@ -1253,7 +1261,7 @@ impl App {
                     }
                 }
             }
-            self.finish_stream(false, false);
+            self.finish_stream(false, false, false);
         }
         self.tool_status = None;
     }
@@ -1299,7 +1307,7 @@ impl App {
                         }
                     }
                 }
-                self.finish_stream(false, true);
+                self.finish_stream(false, true, true);
                 self.api_history
                     .push(ApiMessage::assistant_tool_calls(partial_text, calls.clone()));
                 self.tool_queue.extend(calls);
@@ -1315,7 +1323,7 @@ impl App {
                         }
                     }
                 }
-                self.finish_stream(true, true);
+                self.finish_stream(true, true, true);
             }
             StreamEvent::Error(err) => {
                 if let Some(idx) = self.active_assistant_idx {
@@ -1326,7 +1334,7 @@ impl App {
                     }
                 }
                 self.messages.push(ChatItem::Error(err));
-                self.finish_stream(false, false);
+                self.finish_stream(false, false, false);
             }
         }
     }
@@ -1661,18 +1669,41 @@ impl App {
         }
     }
 
-    fn finish_stream(&mut self, finalize_stats: bool, commit_cost: bool) {
+    fn finish_stream(&mut self, finalize_stats: bool, commit_cost: bool, merge_turn_stats: bool) {
         if commit_cost {
             self.session_cost_usd += self.active_turn_cost_usd();
         }
+        if merge_turn_stats {
+            if let Some(top) = self.stream_top_tps {
+                self.turn_top_tps = Some(match self.turn_top_tps {
+                    Some(prev) => prev.max(top),
+                    None => top,
+                });
+            }
+            if let Some(low) = self.stream_low_tps {
+                self.turn_low_tps = Some(match self.turn_low_tps {
+                    Some(prev) => prev.min(low),
+                    None => low,
+                });
+            }
+        }
         if finalize_stats {
-            if let (Some(top), Some(low)) = (self.stream_top_tps, self.stream_low_tps) {
+            if let Some(top) = self.turn_top_tps.or(self.stream_top_tps) {
                 self.last_top_tps = Some(top);
-                self.last_low_tps = Some(low);
+                self.last_low_tps = Some(
+                    self.turn_low_tps
+                        .or(self.stream_low_tps)
+                        .unwrap_or(top),
+                );
             } else if self.current_tps > 0.0 {
                 self.last_top_tps = Some(self.current_tps);
                 self.last_low_tps = Some(self.current_tps);
             }
+            self.turn_top_tps = None;
+            self.turn_low_tps = None;
+        } else if !merge_turn_stats {
+            self.turn_top_tps = None;
+            self.turn_low_tps = None;
         }
         self.is_streaming = false;
         self.is_thinking = false;
@@ -1722,5 +1753,64 @@ fn unquote(s: &str) -> String {
         s[1..s.len() - 1].trim().to_string()
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn top_tps_keeps_peak_when_low_is_none() {
+        let mut app = App::new(Some(Config::default()));
+        app.is_streaming = true;
+        app.current_tps = 367.0;
+        app.stream_top_tps = Some(680.0);
+        app.stream_low_tps = None;
+        app.finish_stream(true, false, true);
+        assert_eq!(app.last_top_tps, Some(680.0));
+        assert_eq!(app.last_low_tps, Some(680.0));
+    }
+
+    #[tokio::test]
+    async fn top_tps_persists_across_tool_call_subturns() {
+        let mut app = App::new(Some(Config::default()));
+        // Sub-turn 1 peaks at 690 tok/s then invokes a tool
+        app.is_streaming = true;
+        app.record_tps_extremes(690.0, true);
+        app.record_tps_extremes(420.0, true);
+        app.finish_stream(false, false, true);
+        assert_eq!(app.last_top_tps, None);
+
+        // Sub-turn 2 finishes at 180 tok/s
+        app.is_streaming = true;
+        app.record_tps_extremes(180.0, true);
+        app.record_tps_extremes(120.0, true);
+        app.finish_stream(true, false, true);
+
+        assert_eq!(app.last_top_tps, Some(690.0));
+        assert_eq!(app.last_low_tps, Some(120.0));
+    }
+
+    #[tokio::test]
+    async fn top_tps_captures_burst_spike_before_slow_finish() {
+        let mut app = App::new(Some(Config::default()));
+        let t0 = Instant::now() - Duration::from_millis(200);
+        app.is_streaming = true;
+        app.stream_started = Some(t0);
+        app.token_samples.push_back((t0, 140.0));
+        app.token_samples.push_back((Instant::now(), 0.0));
+        app.total_stream_tokens = 140.0;
+        app.recompute_tps(true);
+        let peak = app.current_tps;
+        assert!(peak > 500.0, "expected >500 tok/s peak, got {peak}");
+
+        // Later slow down to ~350 tok/s before ending
+        app.current_tps = 350.0;
+        app.record_tps_extremes(350.0, true);
+        app.finish_stream(true, false, true);
+
+        assert!(app.last_top_tps.unwrap() >= peak - 1e-6);
+        assert_eq!(app.last_low_tps, Some(350.0));
     }
 }

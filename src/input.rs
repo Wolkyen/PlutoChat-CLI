@@ -21,6 +21,10 @@ impl TextInput {
         &self.text
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
     pub fn cursor_char_index(&self) -> usize {
         self.text[..self.cursor].chars().count()
     }

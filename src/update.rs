@@ -9,10 +9,82 @@ use futures_util::StreamExt;
 use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, UnparsedPublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Wolkyen/PlutoChat-CLI/releases/latest";
+const UPDATE_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateCheckCache {
+    checked_at_unix: u64,
+    latest_tag: String,
+}
+
+fn update_cache_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        dirs::config_dir().map(|d| d.join("plutochat").join("update_check.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::home_dir().map(|h| h.join(".config").join("plutochat").join("update_check.json"))
+    }
+}
+
+/// Silent non-blocking startup update check, cached locally for 24h (`update_check.json`).
+/// Never touches `config.json`, returns `Some("vX.Y.Z")` only if strictly newer than current.
+pub async fn check_latest_version_cached() -> Option<String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let cache_path = update_cache_path();
+
+    if let Some(path) = &cache_path {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(cache) = serde_json::from_str::<UpdateCheckCache>(&raw) {
+                if now.saturating_sub(cache.checked_at_unix) < UPDATE_CACHE_TTL_SECS {
+                    return is_newer_version(&cache.latest_tag, current).then_some(cache.latest_tag);
+                }
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("plutochat/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = client.get(LATEST_RELEASE_API).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let info: ReleaseInfo = resp.json().await.ok()?;
+    let tag = info.tag_name.trim().to_string();
+    if tag.is_empty() {
+        return None;
+    }
+
+    if let Some(path) = &cache_path {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let cache = UpdateCheckCache {
+            checked_at_unix: now,
+            latest_tag: tag.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&cache) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    is_newer_version(&tag, current).then_some(tag)
+}
 const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/Wolkyen/PlutoChat-CLI/releases/download/";
 const MAX_BINARY_BYTES: u64 = 50 * 1024 * 1024;

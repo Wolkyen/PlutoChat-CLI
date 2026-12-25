@@ -7,6 +7,7 @@ mod oneshot;
 mod theme;
 mod tools;
 mod ui;
+mod undo;
 mod update;
 
 use std::io::{self, Write};
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -126,6 +127,13 @@ async fn run_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Silent non-blocking update check (cached 24h in update_check.json)
+    let up_tx = app.update_check_tx.clone();
+    tokio::spawn(async move {
+        let latest = update::check_latest_version_cached().await;
+        let _ = up_tx.send(latest);
+    });
+
     loop {
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
         terminal.draw(|f| ui::draw(f, app))?;
@@ -163,6 +171,11 @@ async fn run_loop(
             maybe_fly = app.fly_answer_rx.recv() => {
                 if let Some(res) = maybe_fly {
                     app.handle_fly_answer_result(res);
+                }
+            }
+            maybe_up = app.update_check_rx.recv() => {
+                if let Some(latest) = maybe_up {
+                    app.handle_update_check_result(latest);
                 }
             }
             _ = tick.tick() => {
@@ -215,6 +228,24 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
                 } else {
                     app.scroll_down(3);
                 }
+            }
+            MouseEventKind::Down(MouseButton::Left) if !app.approval_view_full => {
+                if let Some((sb_x, y_top, sb_h)) = app.last_scrollbar_rect {
+                    if mouse.column >= sb_x.saturating_sub(1)
+                        && mouse.column <= sb_x
+                        && mouse.row >= y_top
+                        && mouse.row < y_top + sb_h
+                    {
+                        app.scroll_dragging = true;
+                        app.scroll_to_scrollbar_y(mouse.row);
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if app.scroll_dragging => {
+                app.scroll_to_scrollbar_y(mouse.row);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                app.scroll_dragging = false;
             }
             _ => {}
         },
@@ -443,16 +474,36 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         }
         (KeyCode::Left, _) => app.input.move_left(),
         (KeyCode::Right, _) => app.input.move_right(),
-        (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => app.input.move_home(),
-        (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => app.input.move_end(),
+        (KeyCode::Home, KeyModifiers::CONTROL) => app.scroll_to_top(),
+        (KeyCode::End, KeyModifiers::CONTROL) => app.scroll_to_bottom(),
+        (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+            if app.input.is_empty() {
+                app.scroll_to_top();
+            } else {
+                app.input.move_home();
+            }
+        }
+        (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+            if app.input.is_empty() {
+                app.scroll_to_bottom();
+            } else {
+                app.input.move_end();
+            }
+        }
+        (KeyCode::Up, m) if m.contains(KeyModifiers::ALT) || m.contains(KeyModifiers::CONTROL) => {
+            app.scroll_up(3);
+        }
+        (KeyCode::Down, m) if m.contains(KeyModifiers::ALT) || m.contains(KeyModifiers::CONTROL) => {
+            app.scroll_down(3);
+        }
         (KeyCode::Up, _) => {
             if !app.input.move_up() {
-                app.scroll_up(1);
+                app.scroll_up(2);
             }
         }
         (KeyCode::Down, _) => {
             if !app.input.move_down() {
-                app.scroll_down(1);
+                app.scroll_down(2);
             }
         }
         (KeyCode::PageUp, _) => app.scroll_up(10),

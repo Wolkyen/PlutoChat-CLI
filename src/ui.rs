@@ -818,6 +818,11 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let total_lines = lines.len();
     let vp_h = chat_area.height as usize;
+    let prev_total = app.last_total_lines;
+    // Keep reading position steady while new streaming lines arrive if the user scrolled up
+    if app.scroll_from_bottom > 0 && app.is_streaming && total_lines > prev_total {
+        app.scroll_from_bottom += total_lines - prev_total;
+    }
     app.last_total_lines = total_lines;
     app.last_viewport_height = vp_h;
 
@@ -827,8 +832,60 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom);
 
+    let show_scrollbar = max_scroll > 0 && chat_area.width >= 16 && vp_h >= 2;
+    let text_area = if show_scrollbar {
+        Rect {
+            x: chat_area.x,
+            y: chat_area.y,
+            width: chat_area.width.saturating_sub(2),
+            height: chat_area.height,
+        }
+    } else {
+        chat_area
+    };
+
     let chat_paragraph = Paragraph::new(lines).scroll((scroll_top as u16, 0));
-    frame.render_widget(chat_paragraph, chat_area);
+    frame.render_widget(chat_paragraph, text_area);
+
+    if show_scrollbar {
+        let sb_x = chat_area.x + chat_area.width - 1;
+        app.last_scrollbar_rect = Some((sb_x, chat_area.y, chat_area.height));
+        let track_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(p.muted)
+        };
+        let thumb_style = if no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.accent)
+        };
+        let thumb_h = ((vp_h * vp_h) / total_lines.max(1)).clamp(1, vp_h);
+        let thumb_top = if max_scroll > 0 {
+            ((vp_h - thumb_h) * scroll_top) / max_scroll
+        } else {
+            0
+        };
+        for row in 0..vp_h {
+            let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
+            let (ch, st) = if is_thumb {
+                ("┃", thumb_style)
+            } else {
+                ("│", track_style)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(ch, st))),
+                Rect {
+                    x: sb_x,
+                    y: chat_area.y + row as u16,
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+    } else {
+        app.last_scrollbar_rect = None;
+    }
 
     let bar_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
@@ -1129,8 +1186,51 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
+    // Subtle one-line update notice & scrolled-up indicator in the footer
+    let mut right_notice: Option<(String, Style)> = None;
+    if app.scroll_from_bottom > 0 {
+        let sc_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(p.warn)
+        };
+        right_notice = Some((
+            format!("↓ {} below", app.scroll_from_bottom),
+            sc_style,
+        ));
+    } else if let Some(tag) = &app.update_available {
+        let up_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(p.ok)
+        };
+        right_notice = Some((format!("{tag} available — run pluto update"), up_style));
+    }
+
     let fw = footer_area.width as usize;
-    if show_cost && fw >= left_len + 2 + cost_len {
+    let notice_text = match (&right_notice, show_cost) {
+        (Some((nt, ns)), true) if fw >= left_len + 3 + nt.chars().count() + 3 + cost_len => {
+            Some((nt.clone(), *ns, true))
+        }
+        (Some((nt, ns)), false) if fw >= left_len + 3 + nt.chars().count() => {
+            Some((nt.clone(), *ns, false))
+        }
+        _ => None,
+    };
+
+    if let Some((nt, ns, with_cost)) = notice_text {
+        let extra = if with_cost { 3 + cost_len } else { 0 };
+        let used = left_len + nt.chars().count() + extra;
+        if fw >= used {
+            let gap = fw - used;
+            left_spans.push(Span::raw(" ".repeat(gap)));
+            left_spans.push(Span::styled(nt, ns));
+            if with_cost {
+                left_spans.push(Span::styled(" · ", sep_style));
+                left_spans.push(Span::styled(cost_text, cost_style));
+            }
+        }
+    } else if show_cost && fw >= left_len + 2 + cost_len {
         let gap = fw - left_len - cost_len;
         left_spans.push(Span::raw(" ".repeat(gap)));
         left_spans.push(Span::styled(cost_text, cost_style));

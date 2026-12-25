@@ -11,6 +11,18 @@ use crate::config::{Config, OneshotWebMode, SpeedStatsMode};
 use crate::input::TextInput;
 use crate::theme::ThemeId;
 use crate::tools;
+use crate::undo::{BashUndoSnapshot, UndoReport};
+
+#[derive(Debug, Clone)]
+pub struct TurnSnapshot {
+    pub user_prompt: String,
+    pub messages_len: usize,
+    pub api_history_len: usize,
+    pub session_cost_usd: f64,
+    pub last_top_tps: Option<f64>,
+    pub last_low_tps: Option<f64>,
+    pub bash_snapshots: Vec<BashUndoSnapshot>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -64,6 +76,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/effort", desc: "Set reasoning effort (low / high)", needs_arg: false },
     SlashCommand { cmd: "/speed", desc: "Set Pluto 1.8 Lite speed (fast / ultrafast)", needs_arg: false },
     SlashCommand { cmd: "/fly answer", desc: "Ask Fly 1.8 Lite directly (ephemeral)", needs_arg: true },
+    SlashCommand { cmd: "/theme", desc: "Switch UI theme", needs_arg: false },
+    SlashCommand { cmd: "/retry", desc: "Regenerate the last response", needs_arg: false },
+    SlashCommand { cmd: "/undo", desc: "Undo last turn & bash changes", needs_arg: false },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
     SlashCommand { cmd: "/key", desc: "Update Wolkyen API key", needs_arg: false },
@@ -140,6 +155,11 @@ pub struct App {
     pub scroll_from_bottom: usize,
     pub last_total_lines: usize,
     pub last_viewport_height: usize,
+    pub last_scrollbar_rect: Option<(u16, u16, u16)>,
+    pub scroll_dragging: bool,
+    pub update_available: Option<String>,
+    undo_stack: Vec<TurnSnapshot>,
+    active_bash_undo: Option<BashUndoSnapshot>,
 
     pub is_streaming: bool,
     pub is_thinking: bool,
@@ -189,6 +209,8 @@ pub struct App {
     pub tool_rx: mpsc::UnboundedReceiver<(String, String)>,
     fly_answer_tx: mpsc::UnboundedSender<Result<String, String>>,
     pub fly_answer_rx: mpsc::UnboundedReceiver<Result<String, String>>,
+    pub update_check_tx: mpsc::UnboundedSender<Option<String>>,
+    pub update_check_rx: mpsc::UnboundedReceiver<Option<String>>,
     active_task: Option<JoinHandle<()>>,
 }
 
@@ -198,6 +220,7 @@ impl App {
         let (key_check_tx, key_check_rx) = mpsc::unbounded_channel();
         let (tool_tx, tool_rx) = mpsc::unbounded_channel();
         let (fly_answer_tx, fly_answer_rx) = mpsc::unbounded_channel();
+        let (update_check_tx, update_check_rx) = mpsc::unbounded_channel();
         let no_color = std::env::var_os("NO_COLOR").is_some();
 
         let (screen, cfg, from_initial_onboarding) = match existing_config {
@@ -255,6 +278,11 @@ impl App {
             scroll_from_bottom: 0,
             last_total_lines: 0,
             last_viewport_height: 0,
+            last_scrollbar_rect: None,
+            scroll_dragging: false,
+            update_available: None,
+            undo_stack: Vec::new(),
+            active_bash_undo: None,
 
             is_streaming: false,
             is_thinking: false,
@@ -301,6 +329,8 @@ impl App {
             tool_rx,
             fly_answer_tx,
             fly_answer_rx,
+            update_check_tx,
+            update_check_rx,
             active_task: None,
         }
     }
@@ -403,6 +433,26 @@ impl App {
                 .collect();
         }
 
+        // Dynamic theme completions for `/theme <prefix>`
+        if let Some(rest) = strip_prefix_ci(text, "/theme ") {
+            let q = rest.trim().to_lowercase();
+            return ThemeId::ALL
+                .iter()
+                .filter(|t| {
+                    q.is_empty()
+                        || t.as_config_str().starts_with(&q)
+                        || t.display().to_lowercase().starts_with(&q)
+                        || t.as_config_str().contains(&q)
+                        || t.display().to_lowercase().contains(&q)
+                })
+                .map(|t| SlashSuggestion {
+                    cmd: format!("/theme {}", t.as_config_str()),
+                    desc: format!("Switch to {}", t.display()),
+                    needs_arg: false,
+                })
+                .collect();
+        }
+
         // Dynamic speed completions for `/speed <prefix>` (only when Pluto 1.8 Lite is selected)
         if let Some(rest) = strip_prefix_ci(text, "/speed ") {
             if !api::supports_speed_mode(&self.model) {
@@ -489,6 +539,7 @@ impl App {
             || completed == "/models"
             || completed == "/effort"
             || completed == "/speed"
+            || completed == "/theme"
         {
             // Add trailing space on Tab so argument completions appear immediately
             completed.push(' ');
@@ -860,6 +911,8 @@ impl App {
     pub fn clear_chat(&mut self) {
         self.messages.clear();
         self.api_history.clear();
+        self.undo_stack.clear();
+        self.active_bash_undo = None;
         self.scroll_from_bottom = 0;
         self.current_tps = 0.0;
         self.stream_top_tps = None;
@@ -1041,6 +1094,19 @@ impl App {
                 self.set_speed(self.lite_speed_mode.toggled());
                 return;
             }
+            "/theme" => {
+                let next = self.theme.step(1);
+                self.set_theme(next);
+                return;
+            }
+            "/retry" => {
+                self.retry_last_turn();
+                return;
+            }
+            "/undo" => {
+                self.undo_last_turn();
+                return;
+            }
             "/key" => {
                 self.key_input.clear();
                 self.key_error = None;
@@ -1112,6 +1178,22 @@ impl App {
             return;
         }
 
+        // `/theme <name>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/theme ") {
+            let arg = rest.trim();
+            if let Some(theme) = ThemeId::parse(arg) {
+                self.set_theme(theme);
+            } else {
+                let names: Vec<&str> = ThemeId::ALL.iter().map(|t| t.as_config_str()).collect();
+                self.messages.push(ChatItem::Error(format!(
+                    "Unknown theme '{arg}'. Available: {}",
+                    names.join(", ")
+                )));
+                self.scroll_from_bottom = 0;
+            }
+            return;
+        }
+
         // `/fly answer "prompt"` or `/fly answer prompt` (uses fly-1.8-lite; NOT added to api_history!)
         if let Some(rest) = strip_prefix_ci(trimmed, "/fly answer") {
             let prompt = unquote(rest.trim());
@@ -1165,6 +1247,18 @@ impl App {
         }
 
         let clean = raw.trim_end().to_string();
+        self.undo_stack.push(TurnSnapshot {
+            user_prompt: clean.clone(),
+            messages_len: self.messages.len(),
+            api_history_len: self.api_history.len(),
+            session_cost_usd: self.session_cost_usd,
+            last_top_tps: self.last_top_tps,
+            last_low_tps: self.last_low_tps,
+            bash_snapshots: Vec::new(),
+        });
+        if self.undo_stack.len() > 25 {
+            self.undo_stack.remove(0);
+        }
         self.messages.push(ChatItem::User(clean.clone()));
         self.api_history.push(ApiMessage::user(clean));
         self.scroll_from_bottom = 0;
@@ -1232,6 +1326,12 @@ impl App {
             handle.abort();
         }
         if let Some(id) = self.active_tool_call_id.take() {
+            if let Some(mut snap) = self.active_bash_undo.take() {
+                snap.capture_post();
+                if let Some(turn) = self.undo_stack.last_mut() {
+                    turn.bash_snapshots.push(snap);
+                }
+            }
             self.api_history
                 .push(ApiMessage::tool_result(id, "Cancelled by user.".to_string()));
             self.messages
@@ -1509,6 +1609,8 @@ impl App {
         let id = pb.tool_call_id;
         let cmd = pb.command;
         let timeout = self.bash_timeout_secs;
+        let pre_snap = BashUndoSnapshot::capture_pre(&cmd);
+        self.active_bash_undo = Some(pre_snap);
         let handle = tokio::spawn(async move {
             let out = tools::run_bash(cmd, timeout).await;
             let _ = tx.send((id, out));
@@ -1554,6 +1656,12 @@ impl App {
         self.active_tool_call_id = None;
         self.active_task = None;
         self.tool_status = None;
+        if let Some(mut snap) = self.active_bash_undo.take() {
+            snap.capture_post();
+            if let Some(turn) = self.undo_stack.last_mut() {
+                turn.bash_snapshots.push(snap);
+            }
+        }
         self.api_history
             .push(ApiMessage::tool_result(tool_call_id, output));
         self.process_next_tool();
@@ -1571,6 +1679,95 @@ impl App {
             .unwrap_or(0.0)
     }
 
+    pub fn set_theme(&mut self, theme: ThemeId) {
+        self.theme = theme;
+        let _ = self.save_config();
+        self.messages.push(ChatItem::ToolNote(format!(
+            "theme: {} ({})",
+            theme.display(),
+            theme.as_config_str()
+        )));
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn handle_update_check_result(&mut self, latest_tag: Option<String>) {
+        self.update_available = latest_tag;
+    }
+
+    pub fn retry_last_turn(&mut self) {
+        let Some(turn) = self.undo_stack.pop() else {
+            self.messages
+                .push(ChatItem::Error("Nothing to retry yet.".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+
+        // Revert any non-read-only bash commands from the turn being retried
+        let mut report = UndoReport::default();
+        for snap in turn.bash_snapshots.into_iter().rev() {
+            snap.revert(&mut report);
+        }
+
+        self.messages.truncate(turn.messages_len);
+        self.api_history.truncate(turn.api_history_len);
+        self.session_cost_usd = turn.session_cost_usd;
+        self.last_top_tps = turn.last_top_tps;
+        self.last_low_tps = turn.last_low_tps;
+
+        let prompt = turn.user_prompt;
+        self.undo_stack.push(TurnSnapshot {
+            user_prompt: prompt.clone(),
+            messages_len: self.messages.len(),
+            api_history_len: self.api_history.len(),
+            session_cost_usd: self.session_cost_usd,
+            last_top_tps: self.last_top_tps,
+            last_low_tps: self.last_low_tps,
+            bash_snapshots: Vec::new(),
+        });
+        if !report.restored.is_empty() || !report.removed.is_empty() {
+            self.messages.push(ChatItem::ToolNote(format!(
+                "retry reverted previous run: {}",
+                report.summary()
+            )));
+        }
+        self.messages.push(ChatItem::User(prompt.clone()));
+        self.api_history.push(ApiMessage::user(prompt));
+        self.scroll_from_bottom = 0;
+        self.web_searches_this_turn = 0;
+        self.turn_top_tps = None;
+        self.turn_low_tps = None;
+        self.start_assistant_turn();
+    }
+
+    pub fn undo_last_turn(&mut self) {
+        let Some(turn) = self.undo_stack.pop() else {
+            self.messages
+                .push(ChatItem::Error("Nothing to undo yet.".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+
+        let bash_count = turn.bash_snapshots.len();
+        let mut report = UndoReport::default();
+        for snap in turn.bash_snapshots.into_iter().rev() {
+            snap.revert(&mut report);
+        }
+
+        self.messages.truncate(turn.messages_len);
+        self.api_history.truncate(turn.api_history_len);
+        self.session_cost_usd = turn.session_cost_usd;
+        self.last_top_tps = turn.last_top_tps;
+        self.last_low_tps = turn.last_low_tps;
+
+        let msg = if bash_count > 0 {
+            format!("undid last turn · {}", report.summary())
+        } else {
+            "undid last turn".to_string()
+        };
+        self.messages.push(ChatItem::ToolNote(msg));
+        self.scroll_from_bottom = 0;
+    }
+
     pub fn scroll_up(&mut self, lines: usize) {
         let max_scroll = self.last_total_lines.saturating_sub(self.last_viewport_height);
         self.scroll_from_bottom = (self.scroll_from_bottom + lines).min(max_scroll);
@@ -1578,6 +1775,29 @@ impl App {
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_from_bottom = self.last_total_lines.saturating_sub(self.last_viewport_height);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn scroll_to_scrollbar_y(&mut self, mouse_y: u16) {
+        let Some((_, y_top, height)) = self.last_scrollbar_rect else {
+            return;
+        };
+        let max_scroll = self.last_total_lines.saturating_sub(self.last_viewport_height);
+        if max_scroll == 0 || height <= 1 {
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        let rel = mouse_y.saturating_sub(y_top).min(height - 1) as f64;
+        let frac_from_top = rel / (height - 1) as f64;
+        let scroll_top = (frac_from_top * max_scroll as f64).round() as usize;
+        self.scroll_from_bottom = max_scroll.saturating_sub(scroll_top.min(max_scroll));
     }
 
     fn record_tokens(&mut self, chunk: &str) {

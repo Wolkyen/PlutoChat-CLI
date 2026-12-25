@@ -12,7 +12,8 @@ Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 - **Built-in `web_fetch` tool:** Fetches clean plain text from any public URL (capped at 2,000 characters, stripping HTML, scripts, images, videos, and other non-text elements). Works without a Fly API key and can be toggled in `/settings`.
 - **Optional Fly web search & `/fly answer`:** Add a [Fly API](https://wolkyen.com/fly-api) key during setup, via `/fly`, or in `/settings` to enable the `web_search` tool (powered by `fly-1.8-lite`, configurable per-turn limit, default 2) and `/fly answer "prompt"` (direct `fly-1.8-lite` answer printed in chat without entering AI memory).
 - **Built-in self-updater (`pluto update`):** Automatically detects your OS & architecture (`linux-x86_64`, `linux-i686`, `linux-arm64`, `linux-armv7`, `macos-arm64`, `windows-x86_64`), verifies Ed25519-signed release checksums, shows disk space needed, asks `y`/`n`, streams with a live progress bar, and updates in-place while keeping your settings and encrypted API keys.
-- **Themes, speed stats & API cost calculator:** Switch between 5 built-in themes in `/settings` (`Pluto Blue`, `Wolkyen Ember`, `Terminal Matrix`, `Sakura Violet`, `Nord Frost`), choose `Simple` (live `tok/s`) or `Advanced` (live + per-answer peak `top` and `low` `tok/s`) speed stats, and toggle a live bottom-right **API cost calculator** priced from [wolkyen.com/docs/wolkyen-api](https://wolkyen.com/docs/wolkyen-api).
+- **Themes, speed stats & API cost calculator:** Switch between 5 built-in themes via `/theme <name>` (with `Tab` autocomplete) or in `/settings` (`Pluto Blue`, `Wolkyen Ember`, `Terminal Matrix`, `Sakura Violet`, `Nord Frost`), choose `Simple` (live `tok/s`) or `Advanced` (live + per-answer peak `top` and `low` `tok/s`) speed stats, and toggle a live bottom-right **API cost calculator** priced from [wolkyen.com/docs/wolkyen-api](https://wolkyen.com/docs/wolkyen-api).
+- **Smooth scrolling, `/retry`, `/undo` & update check:** Scroll chat with `Up`/`Down`, `Alt/Ctrl+Up/Down`, `PageUp`/`PageDown`, `Home`/`End`, mouse wheel, or a draggable right-edge scrollbar (stays pinned while streaming). Use `/retry` to regenerate the last response and `/undo` to roll back the last turn and revert non-read-only bash file changes (with honest warnings for irreversible external actions). A silent 24h-cached startup check lets you know when a newer release is available.
 
 ## Setup
 
@@ -73,7 +74,7 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 |---|---|
 | `Enter` | Send message |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert new line |
-| `Up` / `Down` / `PageUp` / `PageDown` / Mouse wheel | Scroll conversation |
+| `Up` / `Down` / `Alt+Up` / `Alt+Down` / `PageUp` / `PageDown` / Mouse wheel & scrollbar | Scroll conversation (`Home`/`End` jump to top/bottom) |
 | `y` / `n` | Approve or deny a requested bash command |
 | `v` | Open/close scrollable full-command viewer (when truncated) |
 | `Esc` | Cancel active stream or running tool |
@@ -84,6 +85,9 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 | `/effort` / `/effort low` / `/effort high` | Toggle or set reasoning effort on `Pluto 1.8` & `M2` (`Low` / `High`, default `High`) |
 | `/speed` / `/speed fast` / `/speed ultrafast` | Toggle or set speed mode on `Pluto 1.8 Lite` (`Fast` default, `Ultrafast` Pro) |
 | `/fly answer "prompt"` | Direct Fly 1.8 Lite answer (ephemeral, not in AI memory) |
+| `/theme` or `/theme <name>` | Cycle or switch UI theme (`Tab` autocomplete) |
+| `/retry` | Revert last turn's edits and regenerate response |
+| `/undo` | Pop last turn and revert non-read-only bash file changes |
 | `/settings` | Open interactive settings menu (`Esc` saves & closes) |
 | `/key` | Update Wolkyen API key |
 | `/fly` or `/fly <key>` | Add or update optional Fly API key |

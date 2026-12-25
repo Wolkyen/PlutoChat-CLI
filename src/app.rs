@@ -1,17 +1,24 @@
 use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::api::{
-    self, ApiMessage, MODELS, ReasoningEffort, SpeedMode, StreamEvent, StreamUsage, ToolCall,
+    self, ApiMessage, LOCAL_MODEL_ID, MODELS, ReasoningEffort, SpeedMode, StreamEvent,
+    StreamUsage, ToolCall,
 };
 use crate::config::{Config, OneshotWebMode, SpeedStatsMode};
 use crate::input::TextInput;
+use crate::local::{
+    self, HardwareInfo, LOCAL_MODELS, LlamaServerManager, LocalBackend, LocalEffortSupport,
+    LocalModelSpec, LocalSetupEvent,
+};
 use crate::theme::ThemeId;
 use crate::tools;
-use crate::undo::{BashUndoSnapshot, UndoReport};
+use crate::undo::{self, BashUndoSnapshot, MAX_AGGREGATE_DISK_BYTES, UndoReport};
 
 #[derive(Debug, Clone)]
 pub struct TurnSnapshot {
@@ -24,16 +31,81 @@ pub struct TurnSnapshot {
     pub bash_snapshots: Vec<BashUndoSnapshot>,
 }
 
+impl TurnSnapshot {
+    fn disk_bytes(&self) -> u64 {
+        self.bash_snapshots.iter().map(|s| s.disk_bytes()).sum()
+    }
+
+    fn cleanup_blobs(&mut self) {
+        for snap in &mut self.bash_snapshots {
+            snap.remove_blobs();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Onboarding,
+    OnboardingWolkyenWarn,
     OnboardingFly,
+    LocalSetup,
     PlutoKey,
     FlyKey,
     Settings,
     OneshotSettings,
     Models,
     Chat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSetupMode {
+    Onboarding,
+    ResetModel,
+    InstallCpuForToggle,
+    CpuRamFallbackPick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSetupStep {
+    Intro,
+    LlamaDir,
+    LlamaConfirm,
+    InstallingLlama,
+    ModelsDir,
+    ModelRecommend,
+    ModelManual,
+    DownloadingModel,
+    CpuRamWarning,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalProgressState {
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub speed_bps: f64,
+}
+
+pub struct LocalSetupState {
+    pub mode: LocalSetupMode,
+    pub step: LocalSetupStep,
+    pub hardware: HardwareInfo,
+    pub target_backend: LocalBackend,
+    pub dir_input: TextInput,
+    pub chosen_llama_dir: PathBuf,
+    pub chosen_models_dir: PathBuf,
+    pub recommended_model: Option<&'static LocalModelSpec>,
+    pub manual_index: usize,
+    pub progress: Option<LocalProgressState>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub return_to_chat_on_cancel: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingConfirm {
+    Retry { summary: String },
+    Undo { summary: String },
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +143,10 @@ pub struct SlashCommand {
 }
 
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand { cmd: "/local", desc: "Switch to your configured local model", needs_arg: false },
+    SlashCommand { cmd: "/local reset", desc: "Pick a new local model & delete old one", needs_arg: false },
+    SlashCommand { cmd: "/local cpu", desc: "Run local model on CPU/RAM instead of GPU", needs_arg: false },
+    SlashCommand { cmd: "/local gpu", desc: "Run local model on GPU", needs_arg: false },
     SlashCommand { cmd: "/model", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/models", desc: "Switch AI model", needs_arg: false },
     SlashCommand { cmd: "/effort", desc: "Set reasoning effort (low / high)", needs_arg: false },
@@ -88,7 +164,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/exit", desc: "Exit PlutoChat", needs_arg: false },
 ];
 
-pub const SETTINGS_COUNT: usize = 12;
+pub const SETTINGS_COUNT: usize = 13;
 
 const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     None,
@@ -118,12 +194,14 @@ const ONESHOT_BASH_ROUND_PRESETS: &[Option<u32>] = &[
 pub struct App {
     pub screen: Screen,
     pub api_key: String,
+    pub wolkyen_key_skipped: bool,
     pub fly_api_key: Option<String>,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
     pub lite_speed_mode: SpeedMode,
     pub bash_enabled: bool,
     pub bash_timeout_secs: Option<u64>,
+    pub undo_snapshots_enabled: bool,
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
     pub web_fetch_enabled: bool,
@@ -136,6 +214,19 @@ pub struct App {
     pub oneshot_max_bash_rounds: Option<u32>,
     pub oneshot_web_mode: OneshotWebMode,
     pub oneshot_web_max_rounds: u8,
+
+    // Local mode config state
+    pub local_onboarding_done: bool,
+    pub local_gpu_backend: Option<LocalBackend>,
+    pub local_active_backend: Option<LocalBackend>,
+    pub local_llama_dir: Option<String>,
+    pub local_llama_cpu_dir: Option<String>,
+    pub local_models_dir: Option<String>,
+    pub local_model_id: Option<String>,
+    pub local_model_path: Option<String>,
+    pub local_setup: Option<LocalSetupState>,
+    pub llama_server: LlamaServerManager,
+    local_loading: bool,
 
     pub key_input: TextInput,
     pub show_key: bool,
@@ -160,6 +251,8 @@ pub struct App {
     pub update_available: Option<String>,
     undo_stack: Vec<TurnSnapshot>,
     active_bash_undo: Option<BashUndoSnapshot>,
+    undo_blob_seq: u64,
+    pub pending_confirm: Option<PendingConfirm>,
 
     pub is_streaming: bool,
     pub is_thinking: bool,
@@ -211,7 +304,12 @@ pub struct App {
     pub fly_answer_rx: mpsc::UnboundedReceiver<Result<String, String>>,
     pub update_check_tx: mpsc::UnboundedSender<Option<String>>,
     pub update_check_rx: mpsc::UnboundedReceiver<Option<String>>,
+    local_setup_tx: mpsc::UnboundedSender<LocalSetupEvent>,
+    pub local_setup_rx: mpsc::UnboundedReceiver<LocalSetupEvent>,
+    local_ready_tx: mpsc::UnboundedSender<Result<u16, String>>,
+    pub local_ready_rx: mpsc::UnboundedReceiver<Result<u16, String>>,
     active_task: Option<JoinHandle<()>>,
+    local_setup_task: Option<JoinHandle<()>>,
 }
 
 impl App {
@@ -221,12 +319,22 @@ impl App {
         let (tool_tx, tool_rx) = mpsc::unbounded_channel();
         let (fly_answer_tx, fly_answer_rx) = mpsc::unbounded_channel();
         let (update_check_tx, update_check_rx) = mpsc::unbounded_channel();
+        let (local_setup_tx, local_setup_rx) = mpsc::unbounded_channel();
+        let (local_ready_tx, local_ready_rx) = mpsc::unbounded_channel();
         let no_color = std::env::var_os("NO_COLOR").is_some();
 
-        let (screen, cfg, from_initial_onboarding) = match existing_config {
-            Some(cfg) => (Screen::Chat, cfg, false),
-            None => (Screen::Onboarding, Config::default(), true),
-        };
+        let (initial_screen, cfg, from_initial_onboarding, trigger_local_upgrade) =
+            match existing_config {
+                Some(cfg) => {
+                    if !cfg.local_onboarding_done && !cfg.has_local_configured() {
+                        // Updating user (e.g. from v0.1.9): run ONLY Local Mode onboarding!
+                        (Screen::LocalSetup, cfg, false, true)
+                    } else {
+                        (Screen::Chat, cfg, false, false)
+                    }
+                }
+                None => (Screen::Onboarding, Config::default(), true, false),
+            };
 
         let models_index = MODELS
             .iter()
@@ -238,15 +346,17 @@ impl App {
             .build()
             .expect("failed to initialize HTTP client");
 
-        Self {
-            screen,
+        let mut app = Self {
+            screen: initial_screen,
             api_key: cfg.api_key,
+            wolkyen_key_skipped: cfg.wolkyen_key_skipped,
             fly_api_key: cfg.fly_api_key,
             model: cfg.model.clone(),
             reasoning_effort: cfg.reasoning_effort,
             lite_speed_mode: cfg.lite_speed_mode,
             bash_enabled: cfg.bash_enabled,
             bash_timeout_secs: cfg.bash_timeout_secs,
+            undo_snapshots_enabled: cfg.undo_snapshots_enabled,
             web_search_enabled: cfg.web_search_enabled,
             web_search_max_per_turn: cfg.web_search_max_per_turn,
             web_fetch_enabled: cfg.web_fetch_enabled,
@@ -259,6 +369,18 @@ impl App {
             oneshot_max_bash_rounds: cfg.oneshot_max_bash_rounds,
             oneshot_web_mode: cfg.oneshot_web_mode,
             oneshot_web_max_rounds: cfg.oneshot_web_max_rounds,
+
+            local_onboarding_done: cfg.local_onboarding_done,
+            local_gpu_backend: cfg.local_gpu_backend,
+            local_active_backend: cfg.local_active_backend,
+            local_llama_dir: cfg.local_llama_dir,
+            local_llama_cpu_dir: cfg.local_llama_cpu_dir,
+            local_models_dir: cfg.local_models_dir,
+            local_model_id: cfg.local_model_id,
+            local_model_path: cfg.local_model_path,
+            local_setup: None,
+            llama_server: LlamaServerManager::new(),
+            local_loading: false,
 
             key_input: TextInput::new(),
             show_key: false,
@@ -283,6 +405,8 @@ impl App {
             update_available: None,
             undo_stack: Vec::new(),
             active_bash_undo: None,
+            undo_blob_seq: 1,
+            pending_confirm: None,
 
             is_streaming: false,
             is_thinking: false,
@@ -331,19 +455,34 @@ impl App {
             fly_answer_rx,
             update_check_tx,
             update_check_rx,
+            local_setup_tx,
+            local_setup_rx,
+            local_ready_tx,
+            local_ready_rx,
             active_task: None,
+            local_setup_task: None,
+        };
+
+        if trigger_local_upgrade {
+            app.begin_local_setup(LocalSetupMode::Onboarding, false);
+        } else if app.api_key.is_empty() && app.has_local_configured() {
+            app.model = LOCAL_MODEL_ID.to_string();
         }
+
+        app
     }
 
     pub fn current_config(&self) -> Config {
         Config {
             api_key: self.api_key.clone(),
+            wolkyen_key_skipped: self.wolkyen_key_skipped,
             fly_api_key: self.fly_api_key.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort,
             lite_speed_mode: self.lite_speed_mode,
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
+            undo_snapshots_enabled: self.undo_snapshots_enabled,
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn,
             web_fetch_enabled: self.web_fetch_enabled,
@@ -356,6 +495,14 @@ impl App {
             oneshot_max_bash_rounds: self.oneshot_max_bash_rounds,
             oneshot_web_mode: self.oneshot_web_mode,
             oneshot_web_max_rounds: self.oneshot_web_max_rounds,
+            local_onboarding_done: self.local_onboarding_done,
+            local_gpu_backend: self.local_gpu_backend,
+            local_active_backend: self.local_active_backend,
+            local_llama_dir: self.local_llama_dir.clone(),
+            local_llama_cpu_dir: self.local_llama_cpu_dir.clone(),
+            local_models_dir: self.local_models_dir.clone(),
+            local_model_id: self.local_model_id.clone(),
+            local_model_path: self.local_model_path.clone(),
         }
     }
 
@@ -366,16 +513,66 @@ impl App {
             .map_err(|e| format!("Failed to save config: {e}"))
     }
 
+    pub fn has_local_configured(&self) -> bool {
+        self.local_model_id.is_some()
+            && self.local_model_path.is_some()
+            && self.local_llama_dir.is_some()
+    }
+
+    pub fn active_local_spec(&self) -> Option<&'static LocalModelSpec> {
+        self.local_model_id
+            .as_deref()
+            .and_then(local::find_local_model)
+    }
+
+    pub fn effective_local_backend(&self) -> LocalBackend {
+        self.local_active_backend
+            .or(self.local_gpu_backend)
+            .unwrap_or(LocalBackend::Cpu)
+    }
+
+    pub fn active_local_effort_support(&self) -> LocalEffortSupport {
+        self.active_local_spec()
+            .map(|s| s.effort)
+            .unwrap_or(LocalEffortSupport::None)
+    }
+
+    pub fn active_model_supports_effort(&self) -> bool {
+        if api::is_local_model(&self.model) {
+            self.active_local_spec()
+                .map(|s| s.supports_effort())
+                .unwrap_or(false)
+        } else {
+            api::supports_reasoning_effort(&self.model)
+        }
+    }
+
+    pub fn has_gpu_option(&self) -> bool {
+        self.local_gpu_backend.map(|b| b.is_gpu()).unwrap_or(false)
+    }
+
     pub fn effective_web_search(&self) -> bool {
         self.web_search_enabled && self.fly_api_key.is_some()
     }
 
     pub fn model_display(&self) -> String {
+        if api::is_local_model(&self.model) {
+            let name = self
+                .active_local_spec()
+                .map(|s| s.display)
+                .unwrap_or("Local");
+            let backend = self.effective_local_backend().display();
+            return format!("{name} ({backend})");
+        }
         api::model_display_name(&self.model)
     }
 
     pub fn filtered_slash_commands(&self) -> Vec<SlashSuggestion> {
-        if self.screen != Screen::Chat || self.pending_approval.is_some() || self.is_busy() {
+        if self.screen != Screen::Chat
+            || self.pending_approval.is_some()
+            || self.pending_confirm.is_some()
+            || self.is_busy()
+        {
             return Vec::new();
         }
         let text = self.input.text();
@@ -410,9 +607,9 @@ impl App {
                 .collect();
         }
 
-        // Dynamic effort completions for `/effort <prefix>` (only when model supports low / high)
+        // Dynamic effort completions for `/effort <prefix>` (works for Pluto 1.8, M2, and local models with effort)
         if let Some(rest) = strip_prefix_ci(text, "/effort ") {
-            if !api::supports_reasoning_effort(&self.model) {
+            if !self.active_model_supports_effort() {
                 return Vec::new();
             }
             let q = rest.trim().to_lowercase();
@@ -477,8 +674,9 @@ impl App {
         }
 
         let needle = text.to_lowercase();
-        let has_effort = api::supports_reasoning_effort(&self.model);
+        let has_effort = self.active_model_supports_effort();
         let has_speed = api::supports_speed_mode(&self.model);
+        let has_gpu = self.has_gpu_option();
         SLASH_COMMANDS
             .iter()
             .filter(|c| {
@@ -486,6 +684,9 @@ impl App {
                     return false;
                 }
                 if c.cmd == "/speed" && !has_speed {
+                    return false;
+                }
+                if (c.cmd == "/local cpu" || c.cmd == "/local gpu") && !has_gpu {
                     return false;
                 }
                 c.cmd.to_lowercase().starts_with(&needle)
@@ -541,7 +742,6 @@ impl App {
             || completed == "/speed"
             || completed == "/theme"
         {
-            // Add trailing space on Tab so argument completions appear immediately
             completed.push(' ');
         }
         self.input.clear();
@@ -579,6 +779,9 @@ impl App {
     }
 
     fn select_model(&mut self, id: &str, display: &str) {
+        if api::is_local_model(&self.model) && !api::is_local_model(id) {
+            self.llama_server.unload();
+        }
         self.model = id.to_string();
         let _ = self.save_config();
         let mode_str = if api::supports_speed_mode(id) {
@@ -592,10 +795,39 @@ impl App {
         self.scroll_from_bottom = 0;
     }
 
+    fn select_local_model_command(&mut self) {
+        if !self.has_local_configured() {
+            self.begin_local_setup(LocalSetupMode::Onboarding, true);
+            return;
+        }
+        let Some(model_path) = self.local_model_path.as_deref() else {
+            self.begin_local_setup(LocalSetupMode::Onboarding, true);
+            return;
+        };
+        if !PathBuf::from(model_path).is_file() {
+            self.messages.push(ChatItem::Error(format!(
+                "Local model file missing at {model_path}. Run /local reset to download a model."
+            )));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        self.model = LOCAL_MODEL_ID.to_string();
+        let _ = self.save_config();
+        let disp = self.model_display();
+        let extra = if self.active_model_supports_effort() {
+            format!(" · {}", self.reasoning_effort.display())
+        } else {
+            String::new()
+        };
+        self.messages
+            .push(ChatItem::ToolNote(format!("model: {disp}{extra}")));
+        self.scroll_from_bottom = 0;
+    }
+
     fn set_effort(&mut self, effort: ReasoningEffort) {
-        if !api::supports_reasoning_effort(&self.model) {
+        if !self.active_model_supports_effort() {
             self.messages.push(ChatItem::Error(
-                "Reasoning effort is only supported on Pluto 1.8 and M2.".to_string(),
+                "Reasoning effort is not supported on the active model.".to_string(),
             ));
             self.scroll_from_bottom = 0;
             return;
@@ -627,6 +859,561 @@ impl App {
         )));
         self.scroll_from_bottom = 0;
     }
+
+    // ─────────────────────────── Local Setup Wizard ───────────────────────────
+
+    pub fn begin_local_setup(&mut self, mode: LocalSetupMode, return_to_chat_on_cancel: bool) {
+        let hardware = local::detect_hardware();
+        let target_backend = match mode {
+            LocalSetupMode::InstallCpuForToggle | LocalSetupMode::CpuRamFallbackPick => {
+                LocalBackend::Cpu
+            }
+            _ => hardware.primary_backend(),
+        };
+
+        let default_llama = match target_backend {
+            LocalBackend::Cpu if self.local_llama_cpu_dir.is_some() => {
+                PathBuf::from(self.local_llama_cpu_dir.as_deref().unwrap())
+            }
+            _ if self.local_llama_dir.is_some() && mode != LocalSetupMode::InstallCpuForToggle => {
+                PathBuf::from(self.local_llama_dir.as_deref().unwrap())
+            }
+            _ => local::default_llama_dir(target_backend),
+        };
+        let default_models = self
+            .local_models_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(local::default_models_dir);
+
+        let avail_mib = hardware.memory_for_backend_mib(target_backend);
+        let recommended = local::recommend_model(avail_mib);
+
+        let (step, prefill_dir, manual_idx, notice) = match mode {
+            LocalSetupMode::Onboarding => (LocalSetupStep::Intro, default_llama.clone(), 0, None),
+            LocalSetupMode::InstallCpuForToggle => (
+                LocalSetupStep::LlamaDir,
+                default_llama.clone(),
+                0,
+                Some("Install a separate CPU llama.cpp build to run models in CPU/RAM.".to_string()),
+            ),
+            LocalSetupMode::ResetModel => {
+                let idx = self
+                    .local_model_id
+                    .as_deref()
+                    .and_then(|id| LOCAL_MODELS.iter().position(|m| m.id == id))
+                    .unwrap_or(0);
+                (
+                    LocalSetupStep::ModelManual,
+                    default_models.clone(),
+                    idx,
+                    Some("Pick a new local model. The previous GGUF file will be deleted after download.".to_string()),
+                )
+            }
+            LocalSetupMode::CpuRamFallbackPick => (
+                LocalSetupStep::ModelManual,
+                default_models.clone(),
+                LOCAL_MODELS.len().saturating_sub(1),
+                Some(format!(
+                    "Pick a model that fits your available RAM ({:.1} GiB avail).",
+                    hardware.ram_avail_mib as f64 / 1024.0
+                )),
+            ),
+        };
+
+        let mut dir_input = TextInput::new();
+        dir_input.insert_str(&prefill_dir.display().to_string());
+
+        self.local_setup = Some(LocalSetupState {
+            mode,
+            step,
+            hardware,
+            target_backend,
+            dir_input,
+            chosen_llama_dir: default_llama,
+            chosen_models_dir: default_models,
+            recommended_model: recommended,
+            manual_index: manual_idx,
+            progress: None,
+            error: None,
+            notice,
+            return_to_chat_on_cancel,
+        });
+        self.screen = Screen::LocalSetup;
+    }
+
+    pub fn local_setup_yes(&mut self) {
+        let Some(st) = self.local_setup.as_mut() else {
+            return;
+        };
+        st.error = None;
+        match st.step {
+            LocalSetupStep::Intro => {
+                let def = local::default_llama_dir(st.target_backend);
+                st.dir_input.clear();
+                st.dir_input.insert_str(&def.display().to_string());
+                st.step = LocalSetupStep::LlamaDir;
+            }
+            LocalSetupStep::LlamaConfirm => {
+                let backend = st.target_backend;
+                let dir = st.chosen_llama_dir.clone();
+                st.step = LocalSetupStep::InstallingLlama;
+                st.progress = Some(LocalProgressState {
+                    phase: format!("Preparing {} llama.cpp install...", backend.display()),
+                    downloaded: 0,
+                    total: None,
+                    speed_bps: 0.0,
+                });
+                let client = self.http.clone();
+                let tx = self.local_setup_tx.clone();
+                let handle = tokio::spawn(async move {
+                    local::install_llama_cpp(client, backend, dir, tx).await;
+                });
+                self.local_setup_task = Some(handle);
+            }
+            LocalSetupStep::ModelRecommend => {
+                if let Some(spec) = st.recommended_model {
+                    let models_dir = st.chosen_models_dir.clone();
+                    st.step = LocalSetupStep::DownloadingModel;
+                    st.progress = Some(LocalProgressState {
+                        phase: format!("Starting {} download...", spec.display),
+                        downloaded: 0,
+                        total: Some(spec.size_bytes),
+                        speed_bps: 0.0,
+                    });
+                    let client = self.http.clone();
+                    let tx = self.local_setup_tx.clone();
+                    let handle = tokio::spawn(async move {
+                        local::download_local_model(client, spec, models_dir, tx).await;
+                    });
+                    self.local_setup_task = Some(handle);
+                } else {
+                    st.step = LocalSetupStep::ModelManual;
+                }
+            }
+            LocalSetupStep::CpuRamWarning => {
+                // User chose to continue anyway on CPU despite RAM warning
+                self.local_setup = None;
+                self.apply_local_cpu_switch(true);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn local_setup_no(&mut self) {
+        let Some(st) = self.local_setup.as_mut() else {
+            return;
+        };
+        st.error = None;
+        match st.step {
+            LocalSetupStep::Intro => {
+                let is_onboarding = st.mode == LocalSetupMode::Onboarding;
+                self.local_setup = None;
+                if is_onboarding {
+                    self.local_onboarding_done = true;
+                    self.from_initial_onboarding = false;
+                    let _ = self.save_config();
+                }
+                self.screen = Screen::Chat;
+                if self.api_key.is_empty() && !self.has_local_configured() {
+                    self.messages.push(ChatItem::ToolNote(
+                        "No API key or local model set yet — run /key or /local anytime."
+                            .to_string(),
+                    ));
+                }
+            }
+            LocalSetupStep::LlamaConfirm => {
+                st.step = LocalSetupStep::LlamaDir;
+            }
+            LocalSetupStep::ModelRecommend => {
+                let idx = st
+                    .recommended_model
+                    .and_then(|r| LOCAL_MODELS.iter().position(|m| m.id == r.id))
+                    .unwrap_or(0);
+                st.manual_index = idx;
+                st.step = LocalSetupStep::ModelManual;
+            }
+            LocalSetupStep::CpuRamWarning => {
+                // User chose to pick another model that fits in RAM
+                let models_dir = self
+                    .local_models_dir
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(local::default_models_dir);
+                st.mode = LocalSetupMode::CpuRamFallbackPick;
+                st.chosen_models_dir = models_dir;
+                st.target_backend = LocalBackend::Cpu;
+                st.manual_index = LOCAL_MODELS.len().saturating_sub(1);
+                st.notice = Some(format!(
+                    "Pick a model for CPU/RAM ({:.1} GiB RAM avail). Old model will be deleted.",
+                    st.hardware.ram_avail_mib as f64 / 1024.0
+                ));
+                st.step = LocalSetupStep::ModelManual;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn local_setup_submit_input(&mut self) {
+        let Some(st) = self.local_setup.as_mut() else {
+            return;
+        };
+        st.error = None;
+        match st.step {
+            LocalSetupStep::LlamaDir => {
+                let raw = st.dir_input.text().trim();
+                if raw.is_empty() {
+                    st.error = Some("Directory path cannot be empty.".to_string());
+                    return;
+                }
+                st.chosen_llama_dir = local::expand_user_path(raw);
+                st.step = LocalSetupStep::LlamaConfirm;
+            }
+            LocalSetupStep::ModelsDir => {
+                let raw = st.dir_input.text().trim();
+                if raw.is_empty() {
+                    st.error = Some("Models directory cannot be empty.".to_string());
+                    return;
+                }
+                let dir = local::expand_user_path(raw);
+                st.chosen_models_dir = dir.clone();
+                let avail_mib = st.hardware.memory_for_backend_mib(st.target_backend);
+                st.recommended_model = local::recommend_model(avail_mib);
+                if st.recommended_model.is_some() {
+                    st.step = LocalSetupStep::ModelRecommend;
+                } else {
+                    st.notice = Some(format!(
+                        "Available memory ({:.1} GiB) is below the 2.8 GiB minimum (incl. 64k Q8 KV + 1 GiB headroom). You may pick manually or press Esc to skip.",
+                        avail_mib as f64 / 1024.0
+                    ));
+                    st.manual_index = LOCAL_MODELS.len().saturating_sub(1);
+                    st.step = LocalSetupStep::ModelManual;
+                }
+                self.local_models_dir = Some(dir.display().to_string());
+                let _ = self.save_config();
+            }
+            LocalSetupStep::ModelManual => {
+                let Some(spec) = LOCAL_MODELS.get(st.manual_index) else {
+                    return;
+                };
+                let models_dir = st.chosen_models_dir.clone();
+                st.step = LocalSetupStep::DownloadingModel;
+                st.progress = Some(LocalProgressState {
+                    phase: format!("Starting {} download...", spec.display),
+                    downloaded: 0,
+                    total: Some(spec.size_bytes),
+                    speed_bps: 0.0,
+                });
+                let client = self.http.clone();
+                let tx = self.local_setup_tx.clone();
+                let handle = tokio::spawn(async move {
+                    local::download_local_model(client, spec, models_dir, tx).await;
+                });
+                self.local_setup_task = Some(handle);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn local_setup_move_up(&mut self) {
+        if let Some(st) = self.local_setup.as_mut() {
+            if st.step == LocalSetupStep::ModelManual {
+                if st.manual_index == 0 {
+                    st.manual_index = LOCAL_MODELS.len() - 1;
+                } else {
+                    st.manual_index -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn local_setup_move_down(&mut self) {
+        if let Some(st) = self.local_setup.as_mut() {
+            if st.step == LocalSetupStep::ModelManual {
+                st.manual_index = (st.manual_index + 1) % LOCAL_MODELS.len();
+            }
+        }
+    }
+
+    pub fn cancel_local_setup(&mut self) {
+        if let Some(handle) = self.local_setup_task.take() {
+            handle.abort();
+        }
+        let Some(st) = self.local_setup.take() else {
+            self.screen = Screen::Chat;
+            return;
+        };
+        if st.mode == LocalSetupMode::Onboarding && !st.return_to_chat_on_cancel {
+            self.local_onboarding_done = true;
+            self.from_initial_onboarding = false;
+            let _ = self.save_config();
+        }
+        self.screen = Screen::Chat;
+    }
+
+    pub fn handle_local_setup_event(&mut self, ev: LocalSetupEvent) {
+        match ev {
+            LocalSetupEvent::Progress {
+                phase,
+                downloaded,
+                total,
+                speed_bps,
+            } => {
+                if let Some(st) = self.local_setup.as_mut() {
+                    st.progress = Some(LocalProgressState {
+                        phase,
+                        downloaded,
+                        total,
+                        speed_bps,
+                    });
+                }
+            }
+            LocalSetupEvent::LlamaInstalled {
+                backend,
+                install_dir,
+            } => {
+                self.local_setup_task = None;
+                let dir_str = install_dir.display().to_string();
+                let mode = self
+                    .local_setup
+                    .as_ref()
+                    .map(|s| s.mode)
+                    .unwrap_or(LocalSetupMode::Onboarding);
+
+                if mode == LocalSetupMode::InstallCpuForToggle {
+                    self.local_llama_cpu_dir = Some(dir_str);
+                    let _ = self.save_config();
+                    self.local_setup = None;
+                    self.try_switch_local_to_cpu();
+                    return;
+                }
+
+                self.local_llama_dir = Some(dir_str);
+                if backend.is_gpu() {
+                    self.local_gpu_backend = Some(backend);
+                } else {
+                    self.local_gpu_backend = None;
+                }
+                self.local_active_backend = Some(backend);
+                let _ = self.save_config();
+
+                if let Some(st) = self.local_setup.as_mut() {
+                    let def_models = self
+                        .local_models_dir
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(local::default_models_dir);
+                    st.dir_input.clear();
+                    st.dir_input.insert_str(&def_models.display().to_string());
+                    st.progress = None;
+                    st.error = None;
+                    st.step = LocalSetupStep::ModelsDir;
+                }
+            }
+            LocalSetupEvent::ModelDownloaded {
+                model_id,
+                model_path,
+            } => {
+                self.local_setup_task = None;
+                let mode = self
+                    .local_setup
+                    .as_ref()
+                    .map(|s| s.mode)
+                    .unwrap_or(LocalSetupMode::Onboarding);
+
+                // Delete previous GGUF on /local reset or CPU RAM fallback pick
+                if matches!(
+                    mode,
+                    LocalSetupMode::ResetModel | LocalSetupMode::CpuRamFallbackPick
+                ) {
+                    self.llama_server.unload();
+                    if let Some(old_path) = self.local_model_path.as_deref() {
+                        let old = PathBuf::from(old_path);
+                        if old != model_path && old.is_file() {
+                            let _ = fs::remove_file(&old);
+                        }
+                    }
+                }
+
+                self.local_model_id = Some(model_id.clone());
+                self.local_model_path = Some(model_path.display().to_string());
+                self.local_onboarding_done = true;
+                self.from_initial_onboarding = false;
+
+                if mode == LocalSetupMode::CpuRamFallbackPick {
+                    self.local_active_backend = Some(LocalBackend::Cpu);
+                    self.model = LOCAL_MODEL_ID.to_string();
+                } else if mode == LocalSetupMode::ResetModel || self.api_key.is_empty() {
+                    self.model = LOCAL_MODEL_ID.to_string();
+                }
+
+                let _ = self.save_config();
+                self.local_setup = None;
+                self.screen = Screen::Chat;
+
+                let name = local::find_local_model(&model_id)
+                    .map(|m| m.display)
+                    .unwrap_or(&model_id);
+                let backend = self.effective_local_backend().display();
+                let msg = match mode {
+                    LocalSetupMode::ResetModel => {
+                        format!("local model switched to {name} ({backend}) · previous model deleted")
+                    }
+                    LocalSetupMode::CpuRamFallbackPick => {
+                        format!("local model switched to {name} (CPU) · previous model deleted")
+                    }
+                    _ => format!("local mode ready: {name} ({backend}) — use /local anytime"),
+                };
+                self.messages.push(ChatItem::ToolNote(msg));
+                self.scroll_from_bottom = 0;
+            }
+            LocalSetupEvent::Error(err) => {
+                self.local_setup_task = None;
+                if let Some(st) = self.local_setup.as_mut() {
+                    st.progress = None;
+                    st.error = Some(err);
+                    // Return to a recoverable step
+                    match st.step {
+                        LocalSetupStep::InstallingLlama => st.step = LocalSetupStep::LlamaDir,
+                        LocalSetupStep::DownloadingModel => st.step = LocalSetupStep::ModelManual,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_local_reset_command(&mut self) {
+        if self.local_llama_dir.is_none() {
+            self.begin_local_setup(LocalSetupMode::Onboarding, true);
+            return;
+        }
+        self.begin_local_setup(LocalSetupMode::ResetModel, true);
+    }
+
+    fn handle_local_cpu_command(&mut self) {
+        if !self.has_gpu_option() {
+            self.messages.push(ChatItem::Error(
+                "/local cpu is only available when a GPU backend is configured.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        if !self.has_local_configured() {
+            self.begin_local_setup(LocalSetupMode::Onboarding, true);
+            return;
+        }
+
+        // Check if second CPU llama.cpp binary is already installed
+        let cpu_ready = self
+            .local_llama_cpu_dir
+            .as_deref()
+            .and_then(|d| local::find_llama_server(&PathBuf::from(d)))
+            .is_some();
+
+        if !cpu_ready {
+            self.begin_local_setup(LocalSetupMode::InstallCpuForToggle, true);
+            return;
+        }
+
+        self.try_switch_local_to_cpu();
+    }
+
+    fn try_switch_local_to_cpu(&mut self) {
+        let Some(spec) = self.active_local_spec() else {
+            self.messages.push(ChatItem::Error(
+                "No local model configured yet. Run /local first.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+
+        let hardware = local::detect_hardware();
+        if !local::model_fits_memory(spec, hardware.ram_avail_mib) {
+            // Does NOT fit in RAM with 64k Q8 KV + 1 GiB headroom -> ask to continue anyway or pick another!
+            let models_dir = self
+                .local_models_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(local::default_models_dir);
+            let notice = format!(
+                "{} needs {:.1} GiB (weights {:.2} + 64k Q8 KV {:.2} + overhead + 1.0 GiB headroom), but only {:.1} GiB RAM is available.",
+                spec.display,
+                spec.min_avail_gib(),
+                spec.weights_gib,
+                spec.kv_cache_64k_q8_gib,
+                hardware.ram_avail_mib as f64 / 1024.0
+            );
+            self.local_setup = Some(LocalSetupState {
+                mode: LocalSetupMode::InstallCpuForToggle,
+                step: LocalSetupStep::CpuRamWarning,
+                hardware,
+                target_backend: LocalBackend::Cpu,
+                dir_input: TextInput::new(),
+                chosen_llama_dir: self
+                    .local_llama_cpu_dir
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| local::default_llama_dir(LocalBackend::Cpu)),
+                chosen_models_dir: models_dir,
+                recommended_model: None,
+                manual_index: 0,
+                progress: None,
+                error: None,
+                notice: Some(notice),
+                return_to_chat_on_cancel: true,
+            });
+            self.screen = Screen::LocalSetup;
+            return;
+        }
+
+        self.apply_local_cpu_switch(false);
+    }
+
+    fn apply_local_cpu_switch(&mut self, forced: bool) {
+        self.llama_server.unload();
+        self.local_active_backend = Some(LocalBackend::Cpu);
+        self.model = LOCAL_MODEL_ID.to_string();
+        let _ = self.save_config();
+        self.screen = Screen::Chat;
+        let note = if forced {
+            format!(
+                "switched to {} (CPU/RAM forced — watch RAM usage)",
+                self.active_local_spec()
+                    .map(|s| s.display)
+                    .unwrap_or("Local")
+            )
+        } else {
+            format!("local backend: {} (CPU/RAM)", self.model_display())
+        };
+        self.messages.push(ChatItem::ToolNote(note));
+        self.scroll_from_bottom = 0;
+    }
+
+    fn handle_local_gpu_command(&mut self) {
+        let Some(gpu_backend) = self.local_gpu_backend else {
+            self.messages.push(ChatItem::Error(
+                "/local gpu is only available when a GPU backend is configured.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+        if !self.has_local_configured() {
+            self.begin_local_setup(LocalSetupMode::Onboarding, true);
+            return;
+        }
+        self.llama_server.unload();
+        self.local_active_backend = Some(gpu_backend);
+        self.model = LOCAL_MODEL_ID.to_string();
+        let _ = self.save_config();
+        self.messages.push(ChatItem::ToolNote(format!(
+            "local backend: {}",
+            self.model_display()
+        )));
+        self.scroll_from_bottom = 0;
+    }
+
+    // ─────────────────────────── Settings Screens ───────────────────────────
 
     pub fn open_settings(&mut self) {
         self.settings_notice = None;
@@ -695,10 +1482,11 @@ impl App {
             5 => self.web_fetch_enabled = !self.web_fetch_enabled,
             6 => self.bash_enabled = !self.bash_enabled,
             7 => self.settings_adjust(1),
-            8 => self.theme = self.theme.step(1),
-            9 => self.speed_stats_mode = self.speed_stats_mode.toggled(),
-            10 => self.cost_calculator_enabled = !self.cost_calculator_enabled,
-            11 => {
+            8 => self.undo_snapshots_enabled = !self.undo_snapshots_enabled,
+            9 => self.theme = self.theme.step(1),
+            10 => self.speed_stats_mode = self.speed_stats_mode.toggled(),
+            11 => self.cost_calculator_enabled = !self.cost_calculator_enabled,
+            12 => {
                 self.oneshot_settings_index = 0;
                 self.screen = Screen::OneshotSettings;
             }
@@ -744,15 +1532,18 @@ impl App {
                 self.bash_timeout_secs = BASH_TIMEOUT_PRESETS[next];
             }
             8 => {
-                self.theme = self.theme.step(dir);
+                self.undo_snapshots_enabled = !self.undo_snapshots_enabled;
             }
             9 => {
-                self.speed_stats_mode = self.speed_stats_mode.toggled();
+                self.theme = self.theme.step(dir);
             }
             10 => {
+                self.speed_stats_mode = self.speed_stats_mode.toggled();
+            }
+            11 => {
                 self.cost_calculator_enabled = !self.cost_calculator_enabled;
             }
-            11 if dir > 0 => {
+            12 if dir > 0 => {
                 self.oneshot_settings_index = 0;
                 self.screen = Screen::OneshotSettings;
             }
@@ -778,12 +1569,15 @@ impl App {
                 self.bash_timeout_secs = None;
             }
             8 => {
-                self.theme = ThemeId::default();
+                self.undo_snapshots_enabled = true;
             }
             9 => {
-                self.speed_stats_mode = SpeedStatsMode::default();
+                self.theme = ThemeId::default();
             }
             10 => {
+                self.speed_stats_mode = SpeedStatsMode::default();
+            }
+            11 => {
                 self.cost_calculator_enabled = true;
             }
             _ => {}
@@ -889,6 +1683,8 @@ impl App {
         self.screen = Screen::Settings;
     }
 
+    // ─────────────────────────── Onboarding & Key Prompts ───────────────────────────
+
     pub fn cancel_key_prompt(&mut self) {
         self.key_input.clear();
         self.key_error = None;
@@ -898,21 +1694,51 @@ impl App {
                 self.should_quit = true;
             }
             Screen::OnboardingFly => {
-                self.from_initial_onboarding = false;
-                self.screen = Screen::Chat;
+                self.advance_after_fly_onboarding();
             }
             Screen::PlutoKey | Screen::FlyKey => {
                 self.screen = self.key_return_screen;
             }
-            Screen::Settings | Screen::OneshotSettings | Screen::Models | Screen::Chat => {}
+            _ => {}
+        }
+    }
+
+    pub fn confirm_skip_wolkyen_key(&mut self) {
+        self.wolkyen_key_skipped = true;
+        self.key_input.clear();
+        self.key_error = None;
+        self.show_key = false;
+        let _ = self.save_config();
+        self.screen = Screen::OnboardingFly;
+    }
+
+    pub fn back_to_wolkyen_key(&mut self) {
+        self.screen = Screen::Onboarding;
+    }
+
+    fn advance_after_fly_onboarding(&mut self) {
+        self.key_input.clear();
+        self.key_error = None;
+        self.show_key = false;
+        if self.from_initial_onboarding && !self.local_onboarding_done {
+            self.begin_local_setup(LocalSetupMode::Onboarding, false);
+        } else {
+            self.from_initial_onboarding = false;
+            self.screen = Screen::Chat;
         }
     }
 
     pub fn clear_chat(&mut self) {
         self.messages.clear();
         self.api_history.clear();
+        for turn in &mut self.undo_stack {
+            turn.cleanup_blobs();
+        }
         self.undo_stack.clear();
-        self.active_bash_undo = None;
+        if let Some(mut active) = self.active_bash_undo.take() {
+            active.remove_blobs();
+        }
+        self.pending_confirm = None;
         self.scroll_from_bottom = 0;
         self.current_tps = 0.0;
         self.stream_top_tps = None;
@@ -928,7 +1754,10 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.is_streaming || self.tool_status.is_some() || self.pending_approval.is_some()
+        self.is_streaming
+            || self.local_loading
+            || self.tool_status.is_some()
+            || self.pending_approval.is_some()
     }
 
     pub fn submit_api_key(&mut self, target: KeyTarget) {
@@ -937,12 +1766,14 @@ impl App {
         }
         let key = self.key_input.text().trim().to_string();
         if key.is_empty() {
-            if self.screen == Screen::OnboardingFly {
-                self.key_input.clear();
+            if self.screen == Screen::Onboarding {
+                // Wolkyen API key is now optional, but requires a strict y/n warning first!
                 self.key_error = None;
-                self.show_key = false;
-                self.from_initial_onboarding = false;
-                self.screen = Screen::Chat;
+                self.screen = Screen::OnboardingWolkyenWarn;
+                return;
+            }
+            if self.screen == Screen::OnboardingFly {
+                self.advance_after_fly_onboarding();
                 return;
             }
             self.key_error = Some("API key cannot be empty.".to_string());
@@ -976,7 +1807,10 @@ impl App {
         match result {
             Ok(()) => {
                 match target {
-                    KeyTarget::Pluto => self.api_key = key,
+                    KeyTarget::Pluto => {
+                        self.api_key = key;
+                        self.wolkyen_key_skipped = false;
+                    }
                     KeyTarget::Fly => {
                         self.fly_api_key = Some(key);
                         self.web_search_enabled = true;
@@ -989,6 +1823,8 @@ impl App {
                         self.show_key = false;
                         if target == KeyTarget::Pluto && self.from_initial_onboarding {
                             self.screen = Screen::OnboardingFly;
+                        } else if target == KeyTarget::Fly && self.screen == Screen::OnboardingFly {
+                            self.advance_after_fly_onboarding();
                         } else if self.screen == Screen::PlutoKey || self.screen == Screen::FlyKey {
                             let dest = self.key_return_screen;
                             self.screen = dest;
@@ -1029,14 +1865,13 @@ impl App {
         }
     }
 
+    // ─────────────────────────── Chat Commands & Messaging ───────────────────────────
+
     pub fn submit_message(&mut self) {
-        if self.is_busy() {
+        if self.is_busy() || self.pending_confirm.is_some() {
             return;
         }
 
-        // If the slash command menu is open and user presses Enter:
-        // - If selected command needs an argument (e.g. `/fly answer`), autocomplete with space.
-        // - Otherwise execute the selected command immediately.
         let matches = self.filtered_slash_commands();
         let raw = if !matches.is_empty() {
             if let Some(sel) = matches.get(self.slash_selected) {
@@ -1086,6 +1921,22 @@ impl App {
                 self.open_models();
                 return;
             }
+            "/local" => {
+                self.select_local_model_command();
+                return;
+            }
+            "/local reset" => {
+                self.handle_local_reset_command();
+                return;
+            }
+            "/local cpu" => {
+                self.handle_local_cpu_command();
+                return;
+            }
+            "/local gpu" => {
+                self.handle_local_gpu_command();
+                return;
+            }
             "/effort" => {
                 self.set_effort(self.reasoning_effort.toggled());
                 return;
@@ -1100,11 +1951,11 @@ impl App {
                 return;
             }
             "/retry" => {
-                self.retry_last_turn();
+                self.request_retry_confirm();
                 return;
             }
             "/undo" => {
-                self.undo_last_turn();
+                self.request_undo_confirm();
                 return;
             }
             "/key" => {
@@ -1139,11 +1990,13 @@ impl App {
             .or_else(|| strip_prefix_ci(trimmed, "/model "))
         {
             let arg = rest.trim();
-            if let Some(spec) = api::resolve_model(arg) {
+            if arg.eq_ignore_ascii_case("local") {
+                self.select_local_model_command();
+            } else if let Some(spec) = api::resolve_model(arg) {
                 self.select_model(spec.id, spec.display);
             } else {
                 self.messages.push(ChatItem::Error(format!(
-                    "Unknown model '{arg}'. Try: Pluto 1.8, Pluto 1.8 Lite, M2"
+                    "Unknown model '{arg}'. Try: Pluto 1.8, Pluto 1.8 Lite, M2, or /local"
                 )));
                 self.scroll_from_bottom = 0;
             }
@@ -1194,7 +2047,7 @@ impl App {
             return;
         }
 
-        // `/fly answer "prompt"` or `/fly answer prompt` (uses fly-1.8-lite; NOT added to api_history!)
+        // `/fly answer "prompt"` or `/fly answer prompt`
         if let Some(rest) = strip_prefix_ci(trimmed, "/fly answer") {
             let prompt = unquote(rest.trim());
             if prompt.is_empty() {
@@ -1212,7 +2065,6 @@ impl App {
                 return;
             };
 
-            // Displayed in chat, intentionally NOT added to `self.api_history`
             self.messages.push(ChatItem::User(prompt.clone()));
             self.messages
                 .push(ChatItem::ToolNote("fly 1.8 lite (not in AI memory)".to_string()));
@@ -1257,7 +2109,8 @@ impl App {
             bash_snapshots: Vec::new(),
         });
         if self.undo_stack.len() > 25 {
-            self.undo_stack.remove(0);
+            let mut old = self.undo_stack.remove(0);
+            old.cleanup_blobs();
         }
         self.messages.push(ChatItem::User(clean.clone()));
         self.api_history.push(ApiMessage::user(clean));
@@ -1274,7 +2127,6 @@ impl App {
         self.tool_status = None;
         match result {
             Ok(answer) => {
-                // Printed like an assistant message, but NOT pushed to `self.api_history`
                 self.messages.push(ChatItem::Assistant(answer));
             }
             Err(err) => {
@@ -1285,6 +2137,11 @@ impl App {
     }
 
     fn start_assistant_turn(&mut self) {
+        if api::is_local_model(&self.model) {
+            self.start_local_assistant_turn();
+            return;
+        }
+
         self.messages.push(ChatItem::Assistant(String::new()));
         self.active_assistant_idx = Some(self.messages.len() - 1);
 
@@ -1321,9 +2178,152 @@ impl App {
         self.active_task = Some(handle);
     }
 
+    fn start_local_assistant_turn(&mut self) {
+        let Some(model_path_str) = self.local_model_path.clone() else {
+            self.messages.push(ChatItem::Error(
+                "No local model configured. Run /local to set one up.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+        let model_path = PathBuf::from(&model_path_str);
+        let backend = self.effective_local_backend();
+
+        let install_dir_str = if backend == LocalBackend::Cpu && self.local_gpu_backend.is_some() {
+            self.local_llama_cpu_dir
+                .clone()
+                .or_else(|| self.local_llama_dir.clone())
+        } else {
+            self.local_llama_dir.clone()
+        };
+        let Some(install_dir_str) = install_dir_str else {
+            self.messages.push(ChatItem::Error(
+                "llama.cpp is not installed yet. Run /local to set it up.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+        let install_dir = PathBuf::from(&install_dir_str);
+
+        if self.llama_server.matches(&model_path, backend) {
+            if let Some(port) = self.llama_server.port {
+                self.llama_server.touch();
+                self.launch_local_stream(port);
+                return;
+            }
+        }
+
+        let Some(server_bin) = local::find_llama_server(&install_dir) else {
+            self.messages.push(ChatItem::Error(format!(
+                "llama-server executable not found in {}. Re-install via /local.",
+                install_dir.display()
+            )));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+
+        match self
+            .llama_server
+            .spawn(&server_bin, &install_dir, &model_path, backend)
+        {
+            Ok(port) => {
+                self.local_loading = true;
+                self.tool_status = Some(format!(
+                    "loading {} ({})...",
+                    self.active_local_spec()
+                        .map(|s| s.display)
+                        .unwrap_or("local model"),
+                    backend.display()
+                ));
+                self.scroll_from_bottom = 0;
+
+                let client = self.http.clone();
+                let tx = self.local_ready_tx.clone();
+                let handle = tokio::spawn(async move {
+                    let res =
+                        local::wait_for_server_health(client, port, Duration::from_secs(180))
+                            .await
+                            .map(|()| port);
+                    let _ = tx.send(res);
+                });
+                self.active_task = Some(handle);
+            }
+            Err(err) => {
+                self.messages.push(ChatItem::Error(err));
+                self.scroll_from_bottom = 0;
+            }
+        }
+    }
+
+    pub fn handle_local_ready_result(&mut self, result: Result<u16, String>) {
+        self.local_loading = false;
+        self.active_task = None;
+        self.tool_status = None;
+        match result {
+            Ok(port) => {
+                self.llama_server.mark_ready();
+                self.launch_local_stream(port);
+            }
+            Err(err) => {
+                self.llama_server.unload();
+                self.messages.push(ChatItem::Error(err));
+                self.scroll_from_bottom = 0;
+            }
+        }
+    }
+
+    fn launch_local_stream(&mut self, port: u16) {
+        self.messages.push(ChatItem::Assistant(String::new()));
+        self.active_assistant_idx = Some(self.messages.len() - 1);
+
+        let now = Instant::now();
+        self.is_streaming = true;
+        self.is_thinking = self.active_model_supports_effort();
+        self.thinking_started = Some(now);
+        self.stream_started = Some(now);
+        self.token_samples.clear();
+        self.total_stream_tokens = 0.0;
+        self.current_tps = 0.0;
+        self.stream_top_tps = None;
+        self.stream_low_tps = None;
+
+        self.active_req_model = LOCAL_MODEL_ID.to_string();
+        self.active_req_speed = self.lite_speed_mode;
+        self.active_input_tokens = estimate_history_tokens(&self.api_history);
+        self.active_output_chars = 0;
+        self.active_usage = None;
+
+        let local_id = self
+            .local_model_id
+            .clone()
+            .unwrap_or_else(|| "local".to_string());
+        let effort_support = self.active_local_effort_support();
+
+        let handle = api::stream_local_chat(
+            self.http.clone(),
+            port,
+            local_id,
+            effort_support,
+            self.reasoning_effort,
+            self.api_history.clone(),
+            self.bash_enabled,
+            self.effective_web_search(),
+            self.web_fetch_enabled,
+            self.stream_tx.clone(),
+        );
+        self.active_task = Some(handle);
+    }
+
     pub fn cancel_active(&mut self) {
         if let Some(handle) = self.active_task.take() {
             handle.abort();
+        }
+        if let Some(handle) = self.local_setup_task.take() {
+            handle.abort();
+        }
+        if self.local_loading {
+            self.local_loading = false;
+            self.llama_server.unload();
         }
         if let Some(id) = self.active_tool_call_id.take() {
             if let Some(mut snap) = self.active_bash_undo.take() {
@@ -1331,6 +2331,7 @@ impl App {
                 if let Some(turn) = self.undo_stack.last_mut() {
                     turn.bash_snapshots.push(snap);
                 }
+                self.enforce_undo_disk_cap();
             }
             self.api_history
                 .push(ApiMessage::tool_result(id, "Cancelled by user.".to_string()));
@@ -1366,9 +2367,21 @@ impl App {
         self.tool_status = None;
     }
 
+    pub fn shutdown_cleanup(&mut self) {
+        self.cancel_active();
+        self.llama_server.unload();
+        for turn in &mut self.undo_stack {
+            turn.cleanup_blobs();
+        }
+        undo::cleanup_session_undo_dir();
+    }
+
     pub fn handle_stream_event(&mut self, ev: StreamEvent) {
         if !self.is_streaming {
             return;
+        }
+        if api::is_local_model(&self.active_req_model) {
+            self.llama_server.touch();
         }
         match ev {
             StreamEvent::Reasoning(chunk) => {
@@ -1609,8 +2622,18 @@ impl App {
         let id = pb.tool_call_id;
         let cmd = pb.command;
         let timeout = self.bash_timeout_secs;
-        let pre_snap = BashUndoSnapshot::capture_pre(&cmd);
-        self.active_bash_undo = Some(pre_snap);
+
+        if self.undo_snapshots_enabled {
+            let pre_snap = BashUndoSnapshot::capture_pre(
+                &cmd,
+                &mut self.undo_blob_seq,
+                MAX_AGGREGATE_DISK_BYTES,
+            );
+            self.active_bash_undo = Some(pre_snap);
+        } else {
+            self.active_bash_undo = None;
+        }
+
         let handle = tokio::spawn(async move {
             let out = tools::run_bash(cmd, timeout).await;
             let _ = tx.send((id, out));
@@ -1661,15 +2684,42 @@ impl App {
             if let Some(turn) = self.undo_stack.last_mut() {
                 turn.bash_snapshots.push(snap);
             }
+            self.enforce_undo_disk_cap();
         }
         self.api_history
             .push(ApiMessage::tool_result(tool_call_id, output));
         self.process_next_tool();
     }
 
+    /// Enforce the hard 128 MiB aggregate disk cap across all retained undo turns
+    /// by evicting the oldest turns' snapshot blobs from disk first.
+    fn enforce_undo_disk_cap(&mut self) {
+        let mut total: u64 = self.undo_stack.iter().map(|t| t.disk_bytes()).sum();
+        if total <= MAX_AGGREGATE_DISK_BYTES {
+            return;
+        }
+        let last_idx = self.undo_stack.len().saturating_sub(1);
+        for idx in 0..last_idx {
+            if total <= MAX_AGGREGATE_DISK_BYTES {
+                break;
+            }
+            let turn_bytes = self.undo_stack[idx].disk_bytes();
+            if turn_bytes > 0 {
+                self.undo_stack[idx].cleanup_blobs();
+                total = total.saturating_sub(turn_bytes);
+            }
+        }
+    }
+
     pub fn on_tick(&mut self) {
         if self.is_streaming {
             self.recompute_tps(false);
+        }
+        if self.llama_server.should_idle_unload(self.is_busy()) {
+            self.llama_server.unload();
+            self.messages.push(ChatItem::ToolNote(
+                "local model unloaded (60s idle)".to_string(),
+            ));
         }
     }
 
@@ -1694,7 +2744,89 @@ impl App {
         self.update_available = latest_tag;
     }
 
-    pub fn retry_last_turn(&mut self) {
+    // ─────────────────────────── /retry & /undo with strict y/n ───────────────────────────
+
+    fn describe_last_turn_action(&self, verb: &str) -> Option<String> {
+        let turn = self.undo_stack.last()?;
+        let preview_prompt = truncate_inline(&turn.user_prompt, 48);
+        let mut targets: Vec<String> = Vec::new();
+        for snap in &turn.bash_snapshots {
+            for t in snap.preview_targets() {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+        let non_ro_cmds = turn
+            .bash_snapshots
+            .iter()
+            .filter(|s| !s.skipped_read_only)
+            .count();
+
+        if !targets.is_empty() {
+            let shown = if targets.len() <= 3 {
+                targets.join(", ")
+            } else {
+                format!("{} +{} more", targets[..3].join(", "), targets.len() - 3)
+            };
+            Some(format!(
+                "{verb} \"{preview_prompt}\"? Will revert {non_ro_cmds} bash cmd{} ({shown}).",
+                if non_ro_cmds == 1 { "" } else { "s" }
+            ))
+        } else if non_ro_cmds > 0 {
+            Some(format!(
+                "{verb} \"{preview_prompt}\"? Will revert {non_ro_cmds} bash cmd{}.",
+                if non_ro_cmds == 1 { "" } else { "s" }
+            ))
+        } else {
+            Some(format!("{verb} \"{preview_prompt}\"?"))
+        }
+    }
+
+    pub fn request_retry_confirm(&mut self) {
+        let Some(summary) = self.describe_last_turn_action("Retry") else {
+            self.messages
+                .push(ChatItem::Error("Nothing to retry yet.".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+        self.pending_confirm = Some(PendingConfirm::Retry { summary });
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn request_undo_confirm(&mut self) {
+        let Some(summary) = self.describe_last_turn_action("Undo") else {
+            self.messages
+                .push(ChatItem::Error("Nothing to undo yet.".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+        self.pending_confirm = Some(PendingConfirm::Undo { summary });
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn confirm_pending_action(&mut self) {
+        let Some(action) = self.pending_confirm.take() else {
+            return;
+        };
+        match action {
+            PendingConfirm::Retry { .. } => self.execute_retry_last_turn(),
+            PendingConfirm::Undo { .. } => self.execute_undo_last_turn(),
+        }
+    }
+
+    pub fn cancel_pending_action(&mut self) {
+        if let Some(action) = self.pending_confirm.take() {
+            let label = match action {
+                PendingConfirm::Retry { .. } => "retry cancelled",
+                PendingConfirm::Undo { .. } => "undo cancelled",
+            };
+            self.messages.push(ChatItem::ToolNote(label.to_string()));
+            self.scroll_from_bottom = 0;
+        }
+    }
+
+    fn execute_retry_last_turn(&mut self) {
         let Some(turn) = self.undo_stack.pop() else {
             self.messages
                 .push(ChatItem::Error("Nothing to retry yet.".to_string()));
@@ -1702,7 +2834,6 @@ impl App {
             return;
         };
 
-        // Revert any non-read-only bash commands from the turn being retried
         let mut report = UndoReport::default();
         for snap in turn.bash_snapshots.into_iter().rev() {
             snap.revert(&mut report);
@@ -1739,7 +2870,7 @@ impl App {
         self.start_assistant_turn();
     }
 
-    pub fn undo_last_turn(&mut self) {
+    fn execute_undo_last_turn(&mut self) {
         let Some(turn) = self.undo_stack.pop() else {
             self.messages
                 .push(ChatItem::Error("Nothing to undo yet.".to_string()));
@@ -1761,12 +2892,16 @@ impl App {
 
         let msg = if bash_count > 0 {
             format!("undid last turn · {}", report.summary())
+        } else if !self.undo_snapshots_enabled {
+            "undid last turn (undo snapshots disabled in /settings)".to_string()
         } else {
             "undid last turn".to_string()
         };
         self.messages.push(ChatItem::ToolNote(msg));
         self.scroll_from_bottom = 0;
     }
+
+    // ─────────────────────────── Scrolling & Metrics ───────────────────────────
 
     pub fn scroll_up(&mut self, lines: usize) {
         let max_scroll = self.last_total_lines.saturating_sub(self.last_viewport_height);
@@ -1847,12 +2982,10 @@ impl App {
         if tps <= 0.0 || !tps.is_finite() {
             return;
         }
-        // Always track the exact highest realtime tok/s value shown to the user.
         self.stream_top_tps = Some(match self.stream_top_tps {
             Some(prev) => prev.max(tps),
             None => tps,
         });
-        // Track lowest active streaming rate on chunk arrivals so idle gaps don't drag it down.
         if from_chunk {
             self.stream_low_tps = Some(match self.stream_low_tps {
                 Some(prev) => prev.min(tps),
@@ -1939,10 +3072,23 @@ impl App {
     }
 }
 
+fn truncate_inline(s: &str, max_chars: usize) -> String {
+    let single = s.replace(['\r', '\n'], " ");
+    let mut out = String::new();
+    for (i, ch) in single.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn estimate_history_tokens(messages: &[ApiMessage]) -> u64 {
     let mut chars: usize = 0;
     for msg in messages {
-        chars += 16; // role + framing overhead estimate
+        chars += 16;
         if let Some(content) = &msg.content {
             chars += content.chars().count();
         }
@@ -1980,9 +3126,15 @@ fn unquote(s: &str) -> String {
 mod tests {
     use super::*;
 
+    fn test_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.local_onboarding_done = true;
+        cfg
+    }
+
     #[tokio::test]
     async fn top_tps_keeps_peak_when_low_is_none() {
-        let mut app = App::new(Some(Config::default()));
+        let mut app = App::new(Some(test_cfg()));
         app.is_streaming = true;
         app.current_tps = 367.0;
         app.stream_top_tps = Some(680.0);
@@ -1994,15 +3146,13 @@ mod tests {
 
     #[tokio::test]
     async fn top_tps_persists_across_tool_call_subturns() {
-        let mut app = App::new(Some(Config::default()));
-        // Sub-turn 1 peaks at 690 tok/s then invokes a tool
+        let mut app = App::new(Some(test_cfg()));
         app.is_streaming = true;
         app.record_tps_extremes(690.0, true);
         app.record_tps_extremes(420.0, true);
         app.finish_stream(false, false, true);
         assert_eq!(app.last_top_tps, None);
 
-        // Sub-turn 2 finishes at 180 tok/s
         app.is_streaming = true;
         app.record_tps_extremes(180.0, true);
         app.record_tps_extremes(120.0, true);
@@ -2014,7 +3164,7 @@ mod tests {
 
     #[tokio::test]
     async fn top_tps_captures_burst_spike_before_slow_finish() {
-        let mut app = App::new(Some(Config::default()));
+        let mut app = App::new(Some(test_cfg()));
         let t0 = Instant::now() - Duration::from_millis(200);
         app.is_streaming = true;
         app.stream_started = Some(t0);
@@ -2025,12 +3175,62 @@ mod tests {
         let peak = app.current_tps;
         assert!(peak > 500.0, "expected >500 tok/s peak, got {peak}");
 
-        // Later slow down to ~350 tok/s before ending
         app.current_tps = 350.0;
         app.record_tps_extremes(350.0, true);
         app.finish_stream(true, false, true);
 
         assert!(app.last_top_tps.unwrap() >= peak - 1e-6);
         assert_eq!(app.last_low_tps, Some(350.0));
+    }
+
+    #[tokio::test]
+    async fn retry_and_undo_require_yn_confirmation() {
+        let mut app = App::new(Some(test_cfg()));
+        app.messages.push(ChatItem::User("hello".to_string()));
+        app.api_history.push(ApiMessage::user("hello".to_string()));
+        app.undo_stack.push(TurnSnapshot {
+            user_prompt: "hello".to_string(),
+            messages_len: 0,
+            api_history_len: 0,
+            session_cost_usd: 0.0,
+            last_top_tps: None,
+            last_low_tps: None,
+            bash_snapshots: Vec::new(),
+        });
+
+        app.request_undo_confirm();
+        assert!(matches!(app.pending_confirm, Some(PendingConfirm::Undo { .. })));
+        // Cancelling keeps the turn intact
+        app.cancel_pending_action();
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Confirming actually pops and undoes
+        app.request_undo_confirm();
+        app.confirm_pending_action();
+        assert!(app.undo_stack.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_effort_wiring_matches_model_capability() {
+        let mut cfg = test_cfg();
+        cfg.model = LOCAL_MODEL_ID.to_string();
+        cfg.local_llama_dir = Some("/opt/llama".to_string());
+        cfg.local_model_path = Some("/opt/model.gguf".to_string());
+
+        // Spark X2.6 4B supports effort
+        cfg.local_model_id = Some("spark-x2.6-4b".to_string());
+        let app_spark = App::new(Some(cfg.clone()));
+        assert!(app_spark.active_model_supports_effort());
+
+        // Nanbeige 4.3 3B supports effort via enable_thinking
+        cfg.local_model_id = Some("nanbeige-4.3-3b".to_string());
+        let app_nb = App::new(Some(cfg.clone()));
+        assert!(app_nb.active_model_supports_effort());
+
+        // LFM3 1.7B has no effort -> hidden
+        cfg.local_model_id = Some("lfm3-1.7b".to_string());
+        let app_lfm = App::new(Some(cfg));
+        assert!(!app_lfm.active_model_supports_effort());
     }
 }

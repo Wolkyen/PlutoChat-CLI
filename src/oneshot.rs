@@ -22,6 +22,11 @@ pub async fn run_oneshot(prompt: String) -> i32 {
         return 1;
     };
 
+    if cfg.api_key.trim().is_empty() {
+        eprintln!("No Wolkyen API key configured. Run 'pluto' and use /key to set one.");
+        return 1;
+    }
+
     if !cfg.bash_enabled {
         eprintln!("One-shot mode requires the bash tool to be enabled in /settings.");
         return 1;

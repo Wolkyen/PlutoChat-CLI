@@ -5,9 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::local::{self, LocalEffortSupport};
+
 pub const API_ENDPOINT: &str = "https://wolkyen.com/v1/pluto/chat/completions";
 pub const HEALTH_ENDPOINT: &str = "https://wolkyen.com/v1/pluto/health";
 pub const FLY_ENDPOINT: &str = "https://wolkyen.com/v1/answer";
+pub const LOCAL_MODEL_ID: &str = "local";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -111,7 +114,13 @@ pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: "pluto-1.8-lite",
         display: "Pluto 1.8 Lite",
-        aliases: &["pluto 1.8 lite", "pluto-1.8-lite", "1.8 lite", "1.8-lite", "lite"],
+        aliases: &[
+            "pluto 1.8 lite",
+            "pluto-1.8-lite",
+            "1.8 lite",
+            "1.8-lite",
+            "lite",
+        ],
     },
     ModelSpec {
         id: "minicom2",
@@ -119,6 +128,10 @@ pub const MODELS: &[ModelSpec] = &[
         aliases: &["m2", "minico m2", "minicom2", "minico-m2"],
     },
 ];
+
+pub fn is_local_model(model_id: &str) -> bool {
+    model_id == LOCAL_MODEL_ID
+}
 
 pub fn supports_reasoning_effort(model_id: &str) -> bool {
     matches!(model_id, "pluto-1.8" | "minicom2")
@@ -131,6 +144,7 @@ pub fn supports_speed_mode(model_id: &str) -> bool {
 /// Per-1M-token API pricing (input, output) in USD from wolkyen.com/docs/wolkyen-api.
 pub fn model_rates_usd_per_m(model_id: &str, speed_mode: SpeedMode) -> (f64, f64) {
     match model_id {
+        LOCAL_MODEL_ID => (0.0, 0.0),
         "pluto-1.8" => (0.80, 1.20),
         "pluto-1.8-lite" => match speed_mode {
             SpeedMode::Fast => (0.735, 1.176),
@@ -154,6 +168,9 @@ pub fn request_cost_usd(
 
 pub fn normalize_model(id: &str) -> String {
     let trimmed = id.trim();
+    if trimmed.eq_ignore_ascii_case(LOCAL_MODEL_ID) {
+        return LOCAL_MODEL_ID.to_string();
+    }
     if let Some(spec) = MODELS.iter().find(|m| m.id == trimmed) {
         spec.id.to_string()
     } else if let Some(spec) = resolve_model(trimmed) {
@@ -174,6 +191,9 @@ pub fn resolve_model(input: &str) -> Option<&'static ModelSpec> {
 }
 
 pub fn model_display_name(id: &str) -> String {
+    if id == LOCAL_MODEL_ID {
+        return "Local".to_string();
+    }
     MODELS
         .iter()
         .find(|m| m.id == id)
@@ -255,6 +275,22 @@ struct ChatRequest {
     fast: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ultrafast: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Serialize)]
+struct LocalChatRequest {
+    model: String,
+    messages: Vec<ApiMessage>,
+    stream: bool,
+    stream_options: serde_json::Value,
+    max_tokens: u32,
+    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<serde_json::Value>>,
 }
@@ -551,6 +587,13 @@ pub fn stream_chat(
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if api_key.trim().is_empty() {
+            let _ = tx.send(StreamEvent::Error(
+                "No Wolkyen API key set — run /key to add one, or switch to /local.".to_string(),
+            ));
+            return;
+        }
+
         let is_lite = supports_speed_mode(&model);
         let (fast, ultrafast) = if is_lite {
             match speed_mode {
@@ -628,88 +671,181 @@ pub fn stream_chat(
             return;
         }
 
-        let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
-        let mut pending_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+        consume_sse_stream(resp, false, tx).await;
+    })
+}
 
-        while let Some(item) = stream.next().await {
-            let bytes = match item {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = tx.send(StreamEvent::Error(format!("stream interrupted: {e}")));
-                    return;
-                }
+/// Stream a chat completion against a local `llama-server` on `127.0.0.1:<port>`.
+/// Always enforces 16k output limit (`max_tokens: 16384`, including reasoning) and `temperature: 0.3`.
+pub fn stream_local_chat(
+    client: reqwest::Client,
+    port: u16,
+    local_model_id: String,
+    effort_support: LocalEffortSupport,
+    reasoning_effort: ReasoningEffort,
+    messages: Vec<ApiMessage>,
+    enable_bash: bool,
+    enable_web_search: bool,
+    enable_web_fetch: bool,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (reasoning_effort_param, chat_template_kwargs) = match effort_support {
+            LocalEffortSupport::NativeEffort => (Some(reasoning_effort.as_api_str()), None),
+            LocalEffortSupport::EnableThinking => (
+                None,
+                Some(json!({
+                    "enable_thinking": reasoning_effort == ReasoningEffort::High
+                })),
+            ),
+            LocalEffortSupport::None => (None, None),
+        };
+
+        let body = LocalChatRequest {
+            model: local_model_id,
+            messages,
+            stream: true,
+            stream_options: json!({ "include_usage": true }),
+            max_tokens: local::LOCAL_MAX_TOKENS,
+            temperature: local::LOCAL_TEMPERATURE,
+            reasoning_effort: reasoning_effort_param,
+            chat_template_kwargs,
+            tools: build_tools(enable_bash, enable_web_search, enable_web_fetch, false),
+        };
+
+        let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let resp = match client
+            .post(&endpoint)
+            .header("Accept", "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(StreamEvent::Error(format!("local llama-server error: {e}")));
+                return;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let short = text.trim();
+            let detail = if short.is_empty() {
+                format!("local llama-server error ({code})")
+            } else {
+                format!("local llama-server error ({code}): {}", truncate_str(short, 140))
             };
+            let _ = tx.send(StreamEvent::Error(detail));
+            return;
+        }
 
-            let text = String::from_utf8_lossy(&bytes);
-            buf.push_str(&text);
+        consume_sse_stream(resp, true, tx).await;
+    })
+}
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
+async fn consume_sse_stream(
+    resp: reqwest::Response,
+    split_inline_think: bool,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+) {
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut pending_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+    let mut think_splitter = ThinkTagSplitter::default();
 
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let payload = payload.trim();
-                if payload.is_empty() {
-                    continue;
-                }
-                if payload == "[DONE]" {
-                    if !pending_calls.is_empty() {
-                        let calls: Vec<ToolCall> = pending_calls.into_values().collect();
-                        let _ = tx.send(StreamEvent::ToolCalls(calls));
-                    } else {
-                        let _ = tx.send(StreamEvent::Done);
-                    }
-                    return;
-                }
+    while let Some(item) = stream.next().await {
+        let bytes = match item {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = tx.send(StreamEvent::Error(format!("stream interrupted: {e}")));
+                return;
+            }
+        };
 
-                if let Ok(chunk) = serde_json::from_str::<StreamChunk>(payload) {
-                    if let Some(usage) = chunk.usage {
-                        if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
-                            let _ = tx.send(StreamEvent::Usage(usage));
+        let text = String::from_utf8_lossy(&bytes);
+        buf.push_str(&text);
+
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim_end_matches('\r').to_string();
+            buf.drain(..=pos);
+
+            let Some(payload) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = payload.trim();
+            if payload.is_empty() {
+                continue;
+            }
+            if payload == "[DONE]" {
+                if split_inline_think {
+                    for ev in think_splitter.finish() {
+                        if tx.send(ev).is_err() {
+                            return;
                         }
                     }
-                    if let Some(choice) = chunk.choices.into_iter().next() {
-                        if let Some(reasoning) = choice.delta.reasoning_content {
-                            if !reasoning.is_empty() {
-                                if tx.send(StreamEvent::Reasoning(reasoning)).is_err() {
-                                    return;
-                                }
+                }
+                if !pending_calls.is_empty() {
+                    let calls: Vec<ToolCall> = pending_calls.into_values().collect();
+                    let _ = tx.send(StreamEvent::ToolCalls(calls));
+                } else {
+                    let _ = tx.send(StreamEvent::Done);
+                }
+                return;
+            }
+
+            if let Ok(chunk) = serde_json::from_str::<StreamChunk>(payload) {
+                if let Some(usage) = chunk.usage {
+                    if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                        let _ = tx.send(StreamEvent::Usage(usage));
+                    }
+                }
+                if let Some(choice) = chunk.choices.into_iter().next() {
+                    if let Some(reasoning) = choice.delta.reasoning_content {
+                        if !reasoning.is_empty() {
+                            if tx.send(StreamEvent::Reasoning(reasoning)).is_err() {
+                                return;
                             }
                         }
-                        if let Some(content) = choice.delta.content {
-                            if !content.is_empty() {
-                                if tx.send(StreamEvent::Content(content)).is_err() {
-                                    return;
+                    }
+                    if let Some(content) = choice.delta.content {
+                        if !content.is_empty() {
+                            if split_inline_think {
+                                for ev in think_splitter.push(&content) {
+                                    if tx.send(ev).is_err() {
+                                        return;
+                                    }
                                 }
+                            } else if tx.send(StreamEvent::Content(content)).is_err() {
+                                return;
                             }
                         }
-                        if let Some(tc_deltas) = choice.delta.tool_calls {
-                            for tc in tc_deltas {
-                                let entry = pending_calls.entry(tc.index).or_insert_with(|| ToolCall {
-                                    id: String::new(),
-                                    kind: "function".to_string(),
-                                    function: ToolCallFunction {
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    },
-                                });
-                                if let Some(id) = tc.id {
-                                    if !id.is_empty() {
-                                        entry.id = id;
+                    }
+                    if let Some(tc_deltas) = choice.delta.tool_calls {
+                        for tc in tc_deltas {
+                            let entry = pending_calls.entry(tc.index).or_insert_with(|| ToolCall {
+                                id: String::new(),
+                                kind: "function".to_string(),
+                                function: ToolCallFunction {
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                },
+                            });
+                            if let Some(id) = tc.id {
+                                if !id.is_empty() {
+                                    entry.id = id;
+                                }
+                            }
+                            if let Some(func) = tc.function {
+                                if let Some(name) = func.name {
+                                    if !name.is_empty() {
+                                        entry.function.name.push_str(&name);
                                     }
                                 }
-                                if let Some(func) = tc.function {
-                                    if let Some(name) = func.name {
-                                        if !name.is_empty() {
-                                            entry.function.name.push_str(&name);
-                                        }
-                                    }
-                                    if let Some(args) = func.arguments {
-                                        entry.function.arguments.push_str(&args);
-                                    }
+                                if let Some(args) = func.arguments {
+                                    entry.function.arguments.push_str(&args);
                                 }
                             }
                         }
@@ -717,14 +853,99 @@ pub fn stream_chat(
                 }
             }
         }
+    }
 
-        if !pending_calls.is_empty() {
-            let calls: Vec<ToolCall> = pending_calls.into_values().collect();
-            let _ = tx.send(StreamEvent::ToolCalls(calls));
-        } else {
-            let _ = tx.send(StreamEvent::Done);
+    if split_inline_think {
+        for ev in think_splitter.finish() {
+            if tx.send(ev).is_err() {
+                return;
+            }
         }
-    })
+    }
+
+    if !pending_calls.is_empty() {
+        let calls: Vec<ToolCall> = pending_calls.into_values().collect();
+        let _ = tx.send(StreamEvent::ToolCalls(calls));
+    } else {
+        let _ = tx.send(StreamEvent::Done);
+    }
+}
+
+/// Fallback splitter for local models that emit `<think>...</think>` inside `delta.content`
+/// rather than `delta.reasoning_content`.
+#[derive(Default)]
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    fn push(&mut self, chunk: &str) -> Vec<StreamEvent> {
+        self.pending.push_str(chunk);
+        let mut out = Vec::new();
+
+        loop {
+            if self.in_think {
+                if let Some(end) = self.pending.find("</think>") {
+                    let r = self.pending[..end].to_string();
+                    if !r.is_empty() {
+                        out.push(StreamEvent::Reasoning(r));
+                    }
+                    self.pending.drain(..end + "</think>".len());
+                    self.in_think = false;
+                } else {
+                    // Hold back up to 7 bytes in case `</think>` is split across chunks
+                    let safe = safe_prefix_len(&self.pending, "</think>".len() - 1);
+                    if safe > 0 {
+                        let r = self.pending[..safe].to_string();
+                        self.pending.drain(..safe);
+                        out.push(StreamEvent::Reasoning(r));
+                    }
+                    break;
+                }
+            } else if let Some(start) = self.pending.find("<think>") {
+                let c = self.pending[..start].to_string();
+                if !c.is_empty() {
+                    out.push(StreamEvent::Content(c));
+                }
+                self.pending.drain(..start + "<think>".len());
+                self.in_think = true;
+            } else {
+                let safe = safe_prefix_len(&self.pending, "<think>".len() - 1);
+                if safe > 0 {
+                    let c = self.pending[..safe].to_string();
+                    self.pending.drain(..safe);
+                    out.push(StreamEvent::Content(c));
+                }
+                break;
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        if !self.pending.is_empty() {
+            let rem = std::mem::take(&mut self.pending);
+            if self.in_think {
+                out.push(StreamEvent::Reasoning(rem));
+            } else {
+                out.push(StreamEvent::Content(rem));
+            }
+        }
+        out
+    }
+}
+
+fn safe_prefix_len(s: &str, keep_tail: usize) -> usize {
+    if s.len() <= keep_tail {
+        return 0;
+    }
+    let mut idx = s.len() - keep_tail;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -737,4 +958,34 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn think_tag_splitter_handles_chunk_boundaries() {
+        let mut sp = ThinkTagSplitter::default();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for piece in ["<thi", "nk>step 1 ", "step 2</th", "ink>final answer"] {
+            for ev in sp.push(piece) {
+                match ev {
+                    StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                    StreamEvent::Content(s) => content.push_str(&s),
+                    _ => {}
+                }
+            }
+        }
+        for ev in sp.finish() {
+            match ev {
+                StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                StreamEvent::Content(s) => content.push_str(&s),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "step 1 step 2");
+        assert_eq!(content, "final answer");
+    }
 }

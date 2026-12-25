@@ -5,8 +5,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::api::{self, MODELS, SpeedMode};
-use crate::app::{App, ChatItem, Screen};
+use crate::app::{
+    App, ChatItem, LocalSetupMode, LocalSetupStep, PendingConfirm, Screen,
+};
 use crate::config::SpeedStatsMode;
+use crate::local::{self, LOCAL_MODELS, LocalEffortSupport};
 use crate::markdown;
 use crate::tools;
 
@@ -34,14 +37,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame,
             app,
             area,
-            "Get a Wolkyen API key at https://wolkyen.com/wolkyen-api and paste it below.",
+            "Get a Wolkyen API key at https://wolkyen.com/wolkyen-api (highly recommended) and paste it below, or press Enter to skip.",
         ),
+        Screen::OnboardingWolkyenWarn => draw_wolkyen_skip_warning(frame, app, area),
         Screen::OnboardingFly => draw_key_prompt(
             frame,
             app,
             area,
             "Optional: get a Fly API key at https://wolkyen.com/fly-api for web search, or press Enter to skip.",
         ),
+        Screen::LocalSetup => draw_local_setup(frame, app, area),
         Screen::PlutoKey => draw_key_prompt(
             frame,
             app,
@@ -59,6 +64,465 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Models => draw_models(frame, app, area),
         Screen::Chat => draw_chat(frame, app, area),
     }
+}
+
+fn draw_wolkyen_skip_warning(frame: &mut Frame, app: &App, area: Rect) {
+    let no_color = app.no_color;
+    let p = app.theme.palette();
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let warn_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(p.muted)
+    };
+    let ok_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.ok).add_modifier(Modifier::BOLD)
+    };
+    let no_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
+    };
+
+    let rule = "─".repeat(inner_w as usize);
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::default(),
+        Line::from(Span::styled("Continue without Wolkyen API key?", warn_style)),
+        Line::from(Span::styled(rule.clone(), bar_style)),
+        Line::default(),
+    ];
+
+    for para in [
+        "A Wolkyen API key is HIGHLY recommended for PlutoChat CLI.",
+        "Without it, cloud models (Pluto 1.8, Pluto 1.8 Lite, M2) will not be available — you will only be able to run Local Mode models on your own hardware.",
+        "You can always add a key later with /key or /settings.",
+    ] {
+        for seg in markdown::wrap_plain_text(para, inner_w as usize) {
+            lines.push(Line::from(seg));
+        }
+        lines.push(Line::default());
+    }
+
+    lines.push(Line::from(Span::styled(rule, bar_style)));
+    lines.push(Line::from(vec![
+        Span::styled("[y] continue without key", ok_style),
+        Span::raw("   "),
+        Span::styled("[n] go back and enter key", no_style),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner_x,
+            y: area.y,
+            width: inner_w,
+            height: area.height,
+        },
+    );
+}
+
+fn draw_local_setup(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(st) = &app.local_setup else {
+        return;
+    };
+
+    let no_color = app.no_color;
+    let p = app.theme.palette();
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let title_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(p.muted)
+    };
+    let muted_style = bar_style;
+    let ok_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.ok).add_modifier(Modifier::BOLD)
+    };
+    let warn_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
+    };
+    let err_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.danger).add_modifier(Modifier::BOLD)
+    };
+    let primary_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
+    };
+    let val_style = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(p.secondary)
+    };
+
+    let title = match st.mode {
+        LocalSetupMode::Onboarding => "Local Mode Setup",
+        LocalSetupMode::ResetModel => "Local Model Reset",
+        LocalSetupMode::InstallCpuForToggle => {
+            if st.step == LocalSetupStep::CpuRamWarning {
+                "CPU RAM Check"
+            } else {
+                "Install CPU llama.cpp"
+            }
+        }
+        LocalSetupMode::CpuRamFallbackPick => "Pick Model for CPU/RAM",
+    };
+
+    let rule = "─".repeat(inner_w as usize);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(title, title_style)));
+    lines.push(Line::from(Span::styled(rule.clone(), bar_style)));
+    lines.push(Line::default());
+
+    for seg in markdown::wrap_plain_text(&st.hardware.summary_line(), inner_w as usize) {
+        lines.push(Line::from(Span::styled(seg, val_style)));
+    }
+    lines.push(Line::default());
+
+    if let Some(notice) = &st.notice {
+        for seg in markdown::wrap_plain_text(notice, inner_w as usize) {
+            lines.push(Line::from(Span::styled(seg, warn_style)));
+        }
+        lines.push(Line::default());
+    }
+
+    let mut input_row_y: Option<u16> = None;
+
+    match st.step {
+        LocalSetupStep::Intro => {
+            let msg = format!(
+                "Local Mode runs open GGUF models privately via {} llama.cpp (64k Q8 KV cache, 16k output limit, auto-unloads after 60s idle).",
+                st.target_backend.display()
+            );
+            for seg in markdown::wrap_plain_text(&msg, inner_w as usize) {
+                lines.push(Line::from(seg));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("[y] set up {} Local Mode", st.target_backend.display()),
+                    ok_style,
+                ),
+                Span::raw("   "),
+                Span::styled("[n] skip for now", muted_style),
+            ]));
+        }
+        LocalSetupStep::LlamaDir => {
+            let prompt = format!(
+                "Where should {} llama.cpp be installed? (Press Enter for default, or edit path)",
+                st.target_backend.display()
+            );
+            for seg in markdown::wrap_plain_text(&prompt, inner_w as usize) {
+                lines.push(Line::from(seg));
+            }
+            lines.push(Line::default());
+            input_row_y = Some(area.y + lines.len() as u16);
+            lines.push(render_single_line_input(&st.dir_input, inner_w, primary_style));
+            lines.push(Line::default());
+            if let Some(err) = &st.error {
+                for seg in markdown::wrap_plain_text(err, inner_w as usize) {
+                    lines.push(Line::from(Span::styled(seg, err_style)));
+                }
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(Span::styled(
+                "Enter continue · Ctrl+U clear · Esc cancel",
+                muted_style,
+            )));
+        }
+        LocalSetupStep::LlamaConfirm => {
+            let msg = format!(
+                "Download and install {} llama.cpp into:",
+                st.target_backend.display()
+            );
+            lines.push(Line::from(msg));
+            lines.push(Line::from(Span::styled(
+                format!("  {}", st.chosen_llama_dir.display()),
+                val_style,
+            )));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(vec![
+                Span::styled("[y] install now", ok_style),
+                Span::raw("   "),
+                Span::styled("[n] change directory", warn_style),
+            ]));
+        }
+        LocalSetupStep::InstallingLlama | LocalSetupStep::DownloadingModel => {
+            if let Some(prog) = &st.progress {
+                for seg in markdown::wrap_plain_text(&prog.phase, inner_w as usize) {
+                    lines.push(Line::from(seg));
+                }
+                lines.push(Line::default());
+
+                let bar_w = (inner_w as usize).saturating_sub(10).clamp(12, 48);
+                let (pct_str, filled) = match prog.total {
+                    Some(t) if t > 0 => {
+                        let frac = (prog.downloaded as f64 / t as f64).clamp(0.0, 1.0);
+                        (
+                            format!("{:>3}%", (frac * 100.0).round() as u32),
+                            (frac * bar_w as f64).round() as usize,
+                        )
+                    }
+                    _ => ("...".to_string(), 0),
+                };
+                let bar = format!(
+                    "{}{}",
+                    "█".repeat(filled.min(bar_w)),
+                    "░".repeat(bar_w.saturating_sub(filled))
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(bar, primary_style),
+                    Span::raw("  "),
+                    Span::styled(pct_str, val_style),
+                ]));
+
+                let detail = match prog.total {
+                    Some(t) if t > 0 => {
+                        let speed = if prog.speed_bps > 1.0 {
+                            format!(" · {}/s", local::format_bytes(prog.speed_bps as u64))
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} / {}{}",
+                            local::format_bytes(prog.downloaded),
+                            local::format_bytes(t),
+                            speed
+                        )
+                    }
+                    _ => local::format_bytes(prog.downloaded),
+                };
+                lines.push(Line::from(Span::styled(detail, muted_style)));
+            } else {
+                lines.push(Line::from(Span::styled("working...", muted_style)));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(Span::styled("Esc cancel download", muted_style)));
+        }
+        LocalSetupStep::ModelsDir => {
+            for seg in markdown::wrap_plain_text(
+                "Where should local GGUF models be stored? (Press Enter for default, or edit path)",
+                inner_w as usize,
+            ) {
+                lines.push(Line::from(seg));
+            }
+            lines.push(Line::default());
+            input_row_y = Some(area.y + lines.len() as u16);
+            lines.push(render_single_line_input(&st.dir_input, inner_w, primary_style));
+            lines.push(Line::default());
+            if let Some(err) = &st.error {
+                for seg in markdown::wrap_plain_text(err, inner_w as usize) {
+                    lines.push(Line::from(Span::styled(seg, err_style)));
+                }
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(Span::styled(
+                "Enter continue · Ctrl+U clear · Esc cancel",
+                muted_style,
+            )));
+        }
+        LocalSetupStep::ModelRecommend => {
+            let mem_kind = if st.target_backend.is_gpu() {
+                "VRAM"
+            } else {
+                "RAM"
+            };
+            let avail_gib = st.hardware.memory_for_backend_mib(st.target_backend) as f64 / 1024.0;
+            lines.push(Line::from(format!(
+                "Available {mem_kind}: {avail_gib:.1} GiB (reserving >= 1.0 GiB headroom)"
+            )));
+            lines.push(Line::default());
+
+            if let Some(spec) = st.recommended_model {
+                lines.push(Line::from(vec![
+                    Span::raw("Recommended model: "),
+                    Span::styled(format!("{} (Q4_K_M)", spec.display), title_style),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  Download: {} · Weights: {:.2} GiB · 64k Q8 KV: {:.2} GiB · Total: ~{:.1} GiB (min {:.1} GiB)",
+                        local::format_bytes(spec.size_bytes),
+                        spec.weights_gib,
+                        spec.kv_cache_64k_q8_gib,
+                        spec.total_runtime_gib(),
+                        spec.min_avail_gib()
+                    ),
+                    muted_style,
+                )));
+                let effort_desc = match spec.effort {
+                    LocalEffortSupport::NativeEffort => "Reasoning effort: supported (/effort low | high)",
+                    LocalEffortSupport::EnableThinking => "Reasoning effort: supported (/effort low | high)",
+                    LocalEffortSupport::None => "Reasoning effort: not used (direct responses)",
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  {effort_desc} · 16k output limit · temp 0.3"),
+                    muted_style,
+                )));
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(rule, bar_style)));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("[y] download {}", spec.display),
+                        ok_style,
+                    ),
+                    Span::raw("   "),
+                    Span::styled("[n] choose manually", warn_style),
+                ]));
+            }
+        }
+        LocalSetupStep::ModelManual => {
+            let avail_mib = st.hardware.memory_for_backend_mib(st.target_backend);
+            let mem_kind = if st.target_backend.is_gpu() {
+                "VRAM"
+            } else {
+                "RAM"
+            };
+            lines.push(Line::from(format!(
+                "Select a Q4_K_M model (available {mem_kind}: {:.1} GiB · all include 64k Q8 KV + 16k max output):",
+                avail_mib as f64 / 1024.0
+            )));
+            lines.push(Line::default());
+
+            for (idx, spec) in LOCAL_MODELS.iter().enumerate() {
+                let selected = idx == st.manual_index;
+                let fits = local::model_fits_memory(spec, avail_mib);
+                let prefix = if selected {
+                    Span::styled("> ", primary_style)
+                } else {
+                    Span::raw("  ")
+                };
+                let name_style = if selected {
+                    title_style
+                } else {
+                    Style::default()
+                };
+                let fit_span = if fits {
+                    Span::styled("fits", ok_style)
+                } else {
+                    Span::styled(
+                        format!("needs {:.1} GiB", spec.min_avail_gib()),
+                        warn_style,
+                    )
+                };
+                lines.push(Line::from(vec![
+                    prefix,
+                    Span::styled(format!("{:<18}", spec.display), name_style),
+                    Span::styled(
+                        format!(
+                            "dl {:<9} · 64k KV {:.2}G · ",
+                            local::format_bytes(spec.size_bytes),
+                            spec.kv_cache_64k_q8_gib
+                        ),
+                        muted_style,
+                    ),
+                    fit_span,
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", spec.notes),
+                    muted_style,
+                )));
+            }
+
+            if let Some(err) = &st.error {
+                lines.push(Line::default());
+                for seg in markdown::wrap_plain_text(err, inner_w as usize) {
+                    lines.push(Line::from(Span::styled(seg, err_style)));
+                }
+            }
+
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ select · Enter download · Esc cancel",
+                muted_style,
+            )));
+        }
+        LocalSetupStep::CpuRamWarning => {
+            lines.push(Line::from(Span::styled(
+                "Running this model in CPU/RAM may cause heavy swapping or OOM.",
+                warn_style,
+            )));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(rule, bar_style)));
+            lines.push(Line::from(vec![
+                Span::styled("[y] continue anyway on CPU", warn_style),
+                Span::raw("   "),
+                Span::styled("[n] pick another model", ok_style),
+            ]));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner_x,
+            y: area.y,
+            width: inner_w,
+            height: area.height,
+        },
+    );
+
+    if let Some(y_in) = input_row_y {
+        if y_in < area.y + area.height {
+            let max_field = inner_w.saturating_sub(2).max(1) as usize;
+            let cursor_idx = st.dir_input.cursor_char_index();
+            let scroll_x = if cursor_idx >= max_field {
+                cursor_idx + 1 - max_field
+            } else {
+                0
+            };
+            let cursor_vis = cursor_idx.saturating_sub(scroll_x);
+            let cursor_x = inner_x + 2 + (cursor_vis as u16).min(inner_w.saturating_sub(3));
+            frame.set_cursor_position(Position::new(cursor_x, y_in));
+        }
+    }
+}
+
+fn render_single_line_input(
+    input: &crate::input::TextInput,
+    width: u16,
+    prompt_style: Style,
+) -> Line<'static> {
+    let raw = input.text();
+    let max_field = width.saturating_sub(2).max(1) as usize;
+    let cursor_idx = input.cursor_char_index();
+    let scroll_x = if cursor_idx >= max_field {
+        cursor_idx + 1 - max_field
+    } else {
+        0
+    };
+    let visible: String = raw.chars().skip(scroll_x).take(max_field).collect();
+    Line::from(vec![Span::styled("> ", prompt_style), Span::raw(visible)])
 }
 
 fn draw_key_prompt(frame: &mut Frame, app: &App, area: Rect, intro: &str) {
@@ -298,6 +762,13 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         Some(s) => tools::format_duration(s),
     };
     let bash_timeout_val = (format!("< {timeout_str} >"), val_style);
+
+    let undo_snap_val = if app.undo_snapshots_enabled {
+        ("on (disk, 128 MiB cap)".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
+
     let theme_val = (format!("< {} >", app.theme.display()), theme_val_style);
     let speed_stats_val = (
         format!("< {} >", app.speed_stats_mode.display()),
@@ -328,7 +799,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         val_style,
     );
 
-    let rows: [(&str, (String, Style)); 12] = [
+    let rows: [(&str, (String, Style)); 13] = [
         ("Wolkyen API key", pluto_val),
         ("Fly API key", fly_val),
         model_opt_row,
@@ -337,6 +808,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         ("Web fetch tool", fetch_val),
         ("Bash tool", bash_val),
         ("Bash timeout", bash_timeout_val),
+        ("Undo snapshots", undo_snap_val),
         ("Theme", theme_val),
         ("Speed stats", speed_stats_val),
         ("API cost calculator", cost_calc_val),
@@ -350,7 +822,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::default());
 
     for (idx, (label, (val, vstyle))) in rows.into_iter().enumerate() {
-        if idx == 2 || idx == 3 || idx == 6 || idx == 8 || idx == 11 {
+        if idx == 2 || idx == 3 || idx == 6 || idx == 9 || idx == 12 {
             lines.push(Line::default());
         }
         let selected = idx == app.settings_index;
@@ -623,7 +1095,7 @@ fn draw_models(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(rule, bar_style)));
     lines.push(Line::from(Span::styled(
-        "↑/↓ select · Enter use model · Esc cancel",
+        "↑/↓ select · Enter use model · Esc cancel (or run /local for local mode)",
         muted_style,
     )));
 
@@ -654,7 +1126,6 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let slash_h: u16 = if slash_matches.is_empty() {
         0
     } else {
-        // 1 thin top rule + visible command rows (capped so small screens never overflow)
         let max_rows = (area.height as usize).saturating_sub(8).min(slash_matches.len());
         if max_rows > 0 {
             (max_rows as u16) + 1
@@ -663,7 +1134,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
-    // Determine bottom box height: either bash approval prompt or auto-extending input
+    // Determine bottom box height: bash approval, retry/undo y/n confirm, or auto-extending input
     let approval_lines = app.pending_approval.as_ref().map(|pb| {
         let cmd_w = (inner_w as usize).saturating_sub(5).max(1);
         let mut wrapped_cmd = Vec::new();
@@ -675,6 +1146,21 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         (wrapped_cmd, cmd_rows, is_truncated)
     });
 
+    let confirm_lines = if approval_lines.is_none() {
+        app.pending_confirm.as_ref().map(|pc| {
+            let (tag, text) = match pc {
+                PendingConfirm::Retry { summary } => ("retry: ", summary.as_str()),
+                PendingConfirm::Undo { summary } => ("undo:  ", summary.as_str()),
+            };
+            let w = (inner_w as usize).saturating_sub(tag.len()).max(1);
+            let wrapped = markdown::wrap_plain_text(text, w);
+            let rows = wrapped.len().max(1).min(3);
+            (tag, wrapped, rows)
+        })
+    } else {
+        None
+    };
+
     let input_content_w = (inner_w as usize).saturating_sub(2).max(1);
     let wrapped = app.input.wrap(input_content_w);
     let max_input_lines = ((area.height as usize) * 40 / 100).max(1);
@@ -682,6 +1168,8 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let bottom_box_h: u16 = if let Some((_, cmd_rows, _)) = &approval_lines {
         (*cmd_rows as u16) + 3
+    } else if let Some((_, _, rows)) = &confirm_lines {
+        (*rows as u16) + 3
     } else {
         (visible_input_lines as u16) + 2
     };
@@ -722,7 +1210,6 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         height: chunks[3].height,
     };
 
-    // Build scrollable chat lines (non-sticky ASCII title at the very top)
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
@@ -819,7 +1306,6 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let total_lines = lines.len();
     let vp_h = chat_area.height as usize;
     let prev_total = app.last_total_lines;
-    // Keep reading position steady while new streaming lines arrive if the user scrolled up
     if app.scroll_from_bottom > 0 && app.is_streaming && total_lines > prev_total {
         app.scroll_from_bottom += total_lines - prev_total;
     }
@@ -945,7 +1431,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.render_widget(Paragraph::new(slash_lines), slash_area);
     }
 
-    // Draw bottom box: either bash approval prompt OR minimalistic auto-extending input
+    // Draw bottom box: bash approval OR retry/undo y/n confirmation OR normal input
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(rule.clone(), bar_style))),
         Rect {
@@ -1037,6 +1523,71 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
                 height: 1,
             },
         );
+    } else if let Some((tag, wrapped_msg, msg_rows)) = confirm_lines {
+        let label_style = if no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
+        };
+        let yes_style = if no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.ok).add_modifier(Modifier::BOLD)
+        };
+        let no_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(p.danger)
+        };
+
+        let pad = " ".repeat(tag.len());
+        let confirm_render: Vec<Line> = wrapped_msg
+            .into_iter()
+            .take(msg_rows)
+            .enumerate()
+            .map(|(i, seg)| {
+                let prefix = if i == 0 {
+                    Span::styled(tag, label_style)
+                } else {
+                    Span::raw(pad.clone())
+                };
+                Line::from(vec![prefix, Span::raw(seg)])
+            })
+            .collect();
+
+        frame.render_widget(
+            Paragraph::new(confirm_render),
+            Rect {
+                x: input_area.x,
+                y: input_area.y + 1,
+                width: inner_w,
+                height: msg_rows as u16,
+            },
+        );
+
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("[y] confirm", yes_style),
+                Span::raw("   "),
+                Span::styled("[n] cancel", no_style),
+            ])),
+            Rect {
+                x: input_area.x,
+                y: input_area.y + 1 + (msg_rows as u16),
+                width: inner_w,
+                height: 1,
+            },
+        );
+
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(rule, bar_style))),
+            Rect {
+                x: input_area.x,
+                y: input_area.y + 2 + (msg_rows as u16),
+                width: inner_w,
+                height: 1,
+            },
+        );
     } else {
         let prompt_style = if no_color {
             Style::default().add_modifier(Modifier::BOLD)
@@ -1093,7 +1644,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 
-    // Minimal 1-line footer: active model + effort/speed + tok/s on bottom-left, session cost on bottom-right
+    // Minimal 1-line footer
     let model_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
@@ -1108,14 +1659,21 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
                 SpeedMode::Ultrafast => Style::default().fg(p.ultrafast),
             }
         };
-        (app.lite_speed_mode.display(), style)
-    } else {
+        (Some(app.lite_speed_mode.display()), style)
+    } else if app.active_model_supports_effort() {
         let style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
         } else {
             Style::default().fg(p.secondary)
         };
-        (app.reasoning_effort.display(), style)
+        (Some(app.reasoning_effort.display()), style)
+    } else {
+        let style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(p.muted)
+        };
+        (None, style)
     };
     let sep_style = if no_color {
         Style::default().add_modifier(Modifier::DIM)
@@ -1131,15 +1689,16 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let model_label = app.model_display();
     let tps_text = format!("{:.1} tok/s", app.current_tps);
-    let mut left_spans = vec![
-        Span::styled(model_label.clone(), model_style),
-        Span::styled(" · ", sep_style),
-        Span::styled(mode_label, mode_style),
-        Span::raw("   "),
-        Span::styled(tps_text.clone(), tps_style),
-    ];
-    let mut left_len =
-        model_label.chars().count() + 3 + mode_label.chars().count() + 3 + tps_text.chars().count();
+    let mut left_spans = vec![Span::styled(model_label.clone(), model_style)];
+    let mut left_len = model_label.chars().count();
+    if let Some(ml) = mode_label {
+        left_spans.push(Span::styled(" · ", sep_style));
+        left_spans.push(Span::styled(ml, mode_style));
+        left_len += 3 + ml.chars().count();
+    }
+    left_spans.push(Span::raw("   "));
+    left_spans.push(Span::styled(tps_text.clone(), tps_style));
+    left_len += 3 + tps_text.chars().count();
 
     let show_cost = app.cost_calculator_enabled;
     let total_cost = app.total_cost_usd();
@@ -1186,7 +1745,6 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    // Subtle one-line update notice & scrolled-up indicator in the footer
     let mut right_notice: Option<(String, Style)> = None;
     if app.scroll_from_bottom > 0 {
         let sc_style = if no_color {
@@ -1194,10 +1752,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             Style::default().fg(p.warn)
         };
-        right_notice = Some((
-            format!("↓ {} below", app.scroll_from_bottom),
-            sc_style,
-        ));
+        right_notice = Some((format!("↓ {} below", app.scroll_from_bottom), sc_style));
     } else if let Some(tag) = &app.update_available {
         let up_style = if no_color {
             Style::default().add_modifier(Modifier::DIM)
@@ -1296,7 +1851,6 @@ fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let rule = "─".repeat(inner_w as usize);
 
-    // Header
     frame.render_widget(
         Paragraph::new(vec![
             Line::default(),
@@ -1311,7 +1865,6 @@ fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         },
     );
 
-    // Scrollable full wrapped command
     let mut cmd_lines: Vec<Line<'static>> = Vec::new();
     for raw in pb.command.split('\n') {
         for seg in markdown::wrap_plain_text(raw, inner_w as usize) {
@@ -1336,7 +1889,6 @@ fn draw_full_command_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         },
     );
 
-    // Footer with actions & scroll controls
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(rule, bar_style)),

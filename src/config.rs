@@ -10,6 +10,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{self, ReasoningEffort, SpeedMode};
+use crate::local::LocalBackend;
 use crate::theme::ThemeId;
 
 const ENC_PREFIX: &str = "enc:v1:";
@@ -136,6 +137,7 @@ fn default_model() -> String {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub api_key: String,
+    pub wolkyen_key_skipped: bool,
     pub fly_api_key: Option<String>,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
@@ -143,6 +145,7 @@ pub struct Config {
     pub bash_enabled: bool,
     /// `None` means infinite (no timeout).
     pub bash_timeout_secs: Option<u64>,
+    pub undo_snapshots_enabled: bool,
     pub web_search_enabled: bool,
     pub web_search_max_per_turn: u8,
     pub web_fetch_enabled: bool,
@@ -157,18 +160,29 @@ pub struct Config {
     pub oneshot_max_bash_rounds: Option<u32>,
     pub oneshot_web_mode: OneshotWebMode,
     pub oneshot_web_max_rounds: u8,
+    // Local mode (llama.cpp) settings
+    pub local_onboarding_done: bool,
+    pub local_gpu_backend: Option<LocalBackend>,
+    pub local_active_backend: Option<LocalBackend>,
+    pub local_llama_dir: Option<String>,
+    pub local_llama_cpu_dir: Option<String>,
+    pub local_models_dir: Option<String>,
+    pub local_model_id: Option<String>,
+    pub local_model_path: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             api_key: String::new(),
+            wolkyen_key_skipped: false,
             fly_api_key: None,
             model: default_model(),
             reasoning_effort: ReasoningEffort::High,
             lite_speed_mode: SpeedMode::Fast,
             bash_enabled: true,
             bash_timeout_secs: None,
+            undo_snapshots_enabled: true,
             web_search_enabled: true,
             web_search_max_per_turn: 2,
             web_fetch_enabled: true,
@@ -181,7 +195,23 @@ impl Default for Config {
             oneshot_max_bash_rounds: None,
             oneshot_web_mode: OneshotWebMode::Both,
             oneshot_web_max_rounds: 2,
+            local_onboarding_done: false,
+            local_gpu_backend: None,
+            local_active_backend: None,
+            local_llama_dir: None,
+            local_llama_cpu_dir: None,
+            local_models_dir: None,
+            local_model_id: None,
+            local_model_path: None,
         }
+    }
+}
+
+impl Config {
+    pub fn has_local_configured(&self) -> bool {
+        self.local_model_id.is_some()
+            && self.local_model_path.is_some()
+            && self.local_llama_dir.is_some()
     }
 }
 
@@ -193,6 +223,8 @@ struct StoredConfig {
     /// Legacy plaintext field (read-only migration path, never written).
     #[serde(default, skip_serializing)]
     api_key: Option<String>,
+    #[serde(default)]
+    wolkyen_key_skipped: bool,
     /// AES-256-GCM encrypted Fly API key (`enc:v1:<nonce>:<ciphertext>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fly_api_key_enc: Option<String>,
@@ -209,6 +241,8 @@ struct StoredConfig {
     bash_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bash_timeout_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    undo_snapshots_enabled: bool,
     #[serde(default = "default_true")]
     web_search_enabled: bool,
     #[serde(default = "default_web_search_max")]
@@ -233,6 +267,22 @@ struct StoredConfig {
     oneshot_web_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oneshot_web_max_rounds: Option<u8>,
+    #[serde(default)]
+    local_onboarding_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_gpu_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_active_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_llama_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_llama_cpu_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_models_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_model_path: Option<String>,
 }
 
 impl Config {
@@ -244,20 +294,33 @@ impl Config {
 
     pub fn load() -> Option<Self> {
         let path = Self::config_path().ok()?;
-        let data = fs::read_to_string(&path).ok()?;
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let data = fs::read_to_string(path).ok()?;
         let stored: StoredConfig = serde_json::from_str(&data).ok()?;
 
         let mut needs_migration = false;
         let api_key = if let Some(enc) = stored.api_key_enc.as_deref() {
-            decrypt_secret(enc)?
+            decrypt_secret(enc).unwrap_or_default()
         } else if let Some(plain) = stored.api_key {
             needs_migration = true;
             plain
         } else {
-            return None;
+            String::new()
         };
 
-        if api_key.trim().is_empty() {
+        let has_local = stored.local_model_id.is_some()
+            && stored.local_model_path.is_some()
+            && stored.local_llama_dir.is_some();
+
+        // Only treat config as uninitialized when there is neither a Wolkyen key nor skipped/local onboarding
+        if api_key.trim().is_empty()
+            && !stored.wolkyen_key_skipped
+            && !stored.local_onboarding_done
+            && !has_local
+        {
             return None;
         }
 
@@ -302,8 +365,21 @@ impl Config {
         let oneshot_model = stored
             .oneshot_model
             .as_deref()
-            .map(api::normalize_model)
-            .unwrap_or_else(|| normalized_model.clone());
+            .map(|m| {
+                let norm = api::normalize_model(m);
+                if api::is_local_model(&norm) {
+                    default_model()
+                } else {
+                    norm
+                }
+            })
+            .unwrap_or_else(|| {
+                if api::is_local_model(&normalized_model) {
+                    default_model()
+                } else {
+                    normalized_model.clone()
+                }
+            });
         let oneshot_reasoning_effort = stored
             .oneshot_reasoning_effort
             .as_deref()
@@ -324,14 +400,25 @@ impl Config {
             .unwrap_or(2)
             .clamp(1, 20);
 
+        let local_gpu_backend = stored
+            .local_gpu_backend
+            .as_deref()
+            .and_then(LocalBackend::parse);
+        let local_active_backend = stored
+            .local_active_backend
+            .as_deref()
+            .and_then(LocalBackend::parse);
+
         let cfg = Self {
             api_key,
+            wolkyen_key_skipped: stored.wolkyen_key_skipped,
             fly_api_key,
             model: normalized_model,
             reasoning_effort,
             lite_speed_mode,
             bash_enabled: stored.bash_enabled,
             bash_timeout_secs: stored.bash_timeout_secs,
+            undo_snapshots_enabled: stored.undo_snapshots_enabled,
             web_search_enabled: stored.web_search_enabled,
             web_search_max_per_turn: stored.web_search_max_per_turn.max(1),
             web_fetch_enabled: stored.web_fetch_enabled,
@@ -344,11 +431,19 @@ impl Config {
             oneshot_max_bash_rounds: stored.oneshot_max_bash_rounds.filter(|&n| n > 0),
             oneshot_web_mode,
             oneshot_web_max_rounds,
+            local_onboarding_done: stored.local_onboarding_done || has_local,
+            local_gpu_backend,
+            local_active_backend,
+            local_llama_dir: stored.local_llama_dir.filter(|s| !s.trim().is_empty()),
+            local_llama_cpu_dir: stored.local_llama_cpu_dir.filter(|s| !s.trim().is_empty()),
+            local_models_dir: stored.local_models_dir.filter(|s| !s.trim().is_empty()),
+            local_model_id: stored.local_model_id.filter(|s| !s.trim().is_empty()),
+            local_model_path: stored.local_model_path.filter(|s| !s.trim().is_empty()),
         };
 
         // Silently upgrade legacy plaintext config to encrypted + atomic 0600 storage
         if needs_migration {
-            let _ = cfg.save();
+            let _ = cfg.save_to_path(path);
         }
 
         Some(cfg)
@@ -356,6 +451,11 @@ impl Config {
 
     pub fn save(&self) -> io::Result<PathBuf> {
         let path = Self::config_path()?;
+        self.save_to_path(&path)?;
+        Ok(path)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             create_private_dir(parent)?;
         }
@@ -374,6 +474,7 @@ impl Config {
         let stored = StoredConfig {
             api_key_enc,
             api_key: None,
+            wolkyen_key_skipped: self.wolkyen_key_skipped,
             fly_api_key_enc,
             fly_api_key: None,
             model: api::normalize_model(&self.model),
@@ -381,6 +482,7 @@ impl Config {
             lite_speed_mode: Some(self.lite_speed_mode.as_config_str().to_string()),
             bash_enabled: self.bash_enabled,
             bash_timeout_secs: self.bash_timeout_secs,
+            undo_snapshots_enabled: self.undo_snapshots_enabled,
             web_search_enabled: self.web_search_enabled,
             web_search_max_per_turn: self.web_search_max_per_turn.max(1),
             web_fetch_enabled: self.web_fetch_enabled,
@@ -393,13 +495,22 @@ impl Config {
             oneshot_max_bash_rounds: self.oneshot_max_bash_rounds.filter(|&n| n > 0),
             oneshot_web_mode: Some(self.oneshot_web_mode.as_config_str().to_string()),
             oneshot_web_max_rounds: Some(self.oneshot_web_max_rounds.clamp(1, 20)),
+            local_onboarding_done: self.local_onboarding_done,
+            local_gpu_backend: self.local_gpu_backend.map(|b| b.as_config_str().to_string()),
+            local_active_backend: self
+                .local_active_backend
+                .map(|b| b.as_config_str().to_string()),
+            local_llama_dir: self.local_llama_dir.clone(),
+            local_llama_cpu_dir: self.local_llama_cpu_dir.clone(),
+            local_models_dir: self.local_models_dir.clone(),
+            local_model_id: self.local_model_id.clone(),
+            local_model_path: self.local_model_path.clone(),
         };
 
         let json = serde_json::to_string_pretty(&stored)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        write_atomic_private(&path, json.as_bytes())?;
-        Ok(path)
+        write_atomic_private(path, json.as_bytes())
     }
 }
 
@@ -524,4 +635,62 @@ fn decrypt_secret(encoded: &str) -> Option<String> {
 
     let plain = key.open_in_place(nonce, Aad::empty(), &mut in_out).ok()?;
     String::from_utf8(plain.to_vec()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v019_config_triggers_local_onboarding_only() {
+        let dir = std::env::temp_dir().join(format!("pluto_cfg_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // Simulate an existing v0.1.9 user config (has Wolkyen key, no local_* fields)
+        let enc = encrypt_secret("wk_test_key_123456").unwrap();
+        let v019_json = format!(
+            r#"{{ "api_key_enc": "{enc}", "model": "pluto-1.8", "bash_enabled": true }}"#
+        );
+        fs::write(&path, v019_json).unwrap();
+
+        let loaded = Config::load_from_path(&path).expect("v0.1.9 config must load");
+        assert_eq!(loaded.api_key, "wk_test_key_123456");
+        assert!(loaded.undo_snapshots_enabled);
+        assert!(!loaded.local_onboarding_done);
+        assert!(!loaded.has_local_configured());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_only_config_loads_without_wolkyen_key() {
+        let dir = std::env::temp_dir().join(format!("pluto_cfg_loc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut cfg = Config::default();
+        cfg.wolkyen_key_skipped = true;
+        cfg.local_onboarding_done = true;
+        cfg.local_gpu_backend = Some(LocalBackend::Cuda);
+        cfg.local_active_backend = Some(LocalBackend::Cuda);
+        cfg.local_llama_dir = Some("/opt/llama".to_string());
+        cfg.local_models_dir = Some("/opt/models".to_string());
+        cfg.local_model_id = Some("spark-x2.6-4b".to_string());
+        cfg.local_model_path = Some("/opt/models/Spark-X2.6-4B-Q4_K_M.gguf".to_string());
+        cfg.model = api::LOCAL_MODEL_ID.to_string();
+        cfg.save_to_path(&path).unwrap();
+
+        let loaded = Config::load_from_path(&path).expect("local-only config must load");
+        assert!(loaded.api_key.is_empty());
+        assert!(loaded.wolkyen_key_skipped);
+        assert!(loaded.local_onboarding_done);
+        assert!(loaded.has_local_configured());
+        assert_eq!(loaded.model, "local");
+        assert_eq!(loaded.local_active_backend, Some(LocalBackend::Cuda));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

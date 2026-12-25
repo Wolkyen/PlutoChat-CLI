@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod config;
 mod input;
+mod local;
 mod markdown;
 mod oneshot;
 mod theme;
@@ -26,7 +27,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::app::{App, KeyTarget, Screen};
+use crate::app::{App, KeyTarget, LocalSetupStep, Screen};
 use crate::config::Config;
 
 fn restore_terminal() {
@@ -45,6 +46,7 @@ fn restore_terminal() {
 #[tokio::main]
 async fn main() -> io::Result<()> {
     update::cleanup_old_binary();
+    undo::cleanup_stale_undo_dirs();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(String::as_str) {
@@ -74,7 +76,7 @@ async fn main() -> io::Result<()> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "plutochat {} — Minimalist TUI for Wolkyen API\n\n\
+                    "plutochat {} — Minimalist TUI for Wolkyen API & Local Models\n\n\
                      USAGE:\n  pluto [OPTIONS | COMMAND]\n  plutochat [OPTIONS | COMMAND]\n  plutocli [OPTIONS | COMMAND]\n\n\
                      COMMANDS:\n  update               Check for updates and update in-place\n  oneshot \"<prompt>\"   Run headlessly with auto-approved bash and print final answer\n\n\
                      OPTIONS:\n  --reset-key          Re-enter your Wolkyen API key\n  -v, --version        Print version\n  -h, --help           Print help",
@@ -96,6 +98,8 @@ async fn main() -> io::Result<()> {
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        local::emergency_kill_llama_server();
+        undo::cleanup_session_undo_dir();
         restore_terminal();
         prev_hook(info);
     }));
@@ -115,6 +119,9 @@ async fn main() -> io::Result<()> {
 
     let res = run_loop(&mut terminal, &mut app).await;
 
+    app.shutdown_cleanup();
+    local::emergency_kill_llama_server();
+    undo::cleanup_session_undo_dir();
     restore_terminal();
     res
 }
@@ -178,13 +185,26 @@ async fn run_loop(
                     app.handle_update_check_result(latest);
                 }
             }
+            maybe_setup = app.local_setup_rx.recv() => {
+                if let Some(ev) = maybe_setup {
+                    app.handle_local_setup_event(ev);
+                    while let Ok(next_ev) = app.local_setup_rx.try_recv() {
+                        app.handle_local_setup_event(next_ev);
+                    }
+                }
+            }
+            maybe_ready = app.local_ready_rx.recv() => {
+                if let Some(res) = maybe_ready {
+                    app.handle_local_ready_result(res);
+                }
+            }
             _ = tick.tick() => {
                 app.on_tick();
             }
         }
     }
 
-    app.cancel_active();
+    app.shutdown_cleanup();
     Ok(())
 }
 
@@ -192,7 +212,9 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => match app.screen {
             Screen::Onboarding | Screen::PlutoKey => handle_key_prompt(app, key, KeyTarget::Pluto),
+            Screen::OnboardingWolkyenWarn => handle_wolkyen_warn_key(app, key),
             Screen::OnboardingFly | Screen::FlyKey => handle_key_prompt(app, key, KeyTarget::Fly),
+            Screen::LocalSetup => handle_local_setup_key(app, key),
             Screen::Settings => handle_settings_key(app, key),
             Screen::OneshotSettings => handle_oneshot_settings_key(app, key),
             Screen::Models => handle_models_key(app, key),
@@ -206,13 +228,25 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
                     app.key_error = None;
                 }
             }
+            Screen::LocalSetup => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    if matches!(st.step, LocalSetupStep::LlamaDir | LocalSetupStep::ModelsDir) {
+                        let single = text.replace(['\r', '\n'], "");
+                        st.dir_input.insert_str(&single);
+                        st.error = None;
+                    }
+                }
+            }
             Screen::Chat => {
-                if app.pending_approval.is_none() {
+                if app.pending_approval.is_none() && app.pending_confirm.is_none() {
                     app.input.insert_str(&text);
                     app.clamp_slash_selection();
                 }
             }
-            Screen::Settings | Screen::OneshotSettings | Screen::Models => {}
+            Screen::OnboardingWolkyenWarn
+            | Screen::Settings
+            | Screen::OneshotSettings
+            | Screen::Models => {}
         },
         Event::Mouse(mouse) if app.screen == Screen::Chat => match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -250,6 +284,119 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
             _ => {}
         },
         _ => {}
+    }
+}
+
+fn handle_wolkyen_warn_key(app: &mut App, key: KeyEvent) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            app.confirm_skip_wolkyen_key();
+        }
+        (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT) | (KeyCode::Esc, _) => {
+            app.back_to_wolkyen_key();
+        }
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            app.should_quit = true;
+        }
+        _ => {}
+    }
+}
+
+fn handle_local_setup_key(app: &mut App, key: KeyEvent) {
+    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        app.cancel_local_setup();
+        app.should_quit = true;
+        return;
+    }
+
+    let Some(step) = app.local_setup.as_ref().map(|s| s.step) else {
+        app.screen = Screen::Chat;
+        return;
+    };
+
+    match step {
+        LocalSetupStep::Intro
+        | LocalSetupStep::LlamaConfirm
+        | LocalSetupStep::ModelRecommend
+        | LocalSetupStep::CpuRamWarning => match (key.code, key.modifiers) {
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.local_setup_yes();
+            }
+            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.local_setup_no();
+            }
+            (KeyCode::Esc, _) => {
+                app.cancel_local_setup();
+            }
+            _ => {}
+        },
+        LocalSetupStep::LlamaDir | LocalSetupStep::ModelsDir => match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => app.cancel_local_setup(),
+            (KeyCode::Enter, _) => app.local_setup_submit_input(),
+            (KeyCode::Backspace, _) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.backspace();
+                    st.error = None;
+                }
+            }
+            (KeyCode::Delete, _) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.delete();
+                    st.error = None;
+                }
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.clear();
+                    st.error = None;
+                }
+            }
+            (KeyCode::Left, _) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.move_left();
+                }
+            }
+            (KeyCode::Right, _) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.move_right();
+                }
+            }
+            (KeyCode::Home, _) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.move_home();
+                }
+            }
+            (KeyCode::End, _) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.move_end();
+                }
+            }
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                if let Some(st) = app.local_setup.as_mut() {
+                    st.dir_input.insert_char(c);
+                    st.error = None;
+                }
+            }
+            _ => {}
+        },
+        LocalSetupStep::ModelManual => match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => app.cancel_local_setup(),
+            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                app.local_setup_move_up()
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                app.local_setup_move_down()
+            }
+            (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                app.local_setup_submit_input()
+            }
+            _ => {}
+        },
+        LocalSetupStep::InstallingLlama | LocalSetupStep::DownloadingModel => {
+            if key.code == KeyCode::Esc {
+                app.cancel_local_setup();
+            }
+        }
     }
 }
 
@@ -406,6 +553,26 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
                     app.scroll_down(10);
                 }
             }
+            _ => {}
+        }
+        return;
+    }
+
+    // Strict y/n confirmation for /retry and /undo
+    if app.pending_confirm.is_some() {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.confirm_pending_action();
+            }
+            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Esc, _) => {
+                app.cancel_pending_action();
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                app.cancel_pending_action();
+            }
+            (KeyCode::Up, _) | (KeyCode::PageUp, _) => app.scroll_up(3),
+            (KeyCode::Down, _) | (KeyCode::PageDown, _) => app.scroll_down(3),
             _ => {}
         }
         return;

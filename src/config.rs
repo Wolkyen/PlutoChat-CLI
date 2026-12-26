@@ -139,6 +139,13 @@ pub struct Config {
     pub api_key: String,
     pub wolkyen_key_skipped: bool,
     pub fly_api_key: Option<String>,
+    /// True if a stored `api_key_enc` existed on disk but could not be decrypted.
+    pub api_key_decrypt_failed: bool,
+    /// True if a stored `fly_api_key_enc` existed on disk but could not be decrypted.
+    pub fly_api_key_decrypt_failed: bool,
+    /// Original encrypted blobs preserved so saving unrelated settings never wipes unreadable keys.
+    pub raw_api_key_enc: Option<String>,
+    pub raw_fly_api_key_enc: Option<String>,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
     pub lite_speed_mode: SpeedMode,
@@ -177,6 +184,10 @@ impl Default for Config {
             api_key: String::new(),
             wolkyen_key_skipped: false,
             fly_api_key: None,
+            api_key_decrypt_failed: false,
+            fly_api_key_decrypt_failed: false,
+            raw_api_key_enc: None,
+            raw_fly_api_key_enc: None,
             model: default_model(),
             reasoning_effort: ReasoningEffort::High,
             lite_speed_mode: SpeedMode::Fast,
@@ -302,8 +313,17 @@ impl Config {
         let stored: StoredConfig = serde_json::from_str(&data).ok()?;
 
         let mut needs_migration = false;
+        let mut api_key_decrypt_failed = false;
+        let mut raw_api_key_enc = None;
         let api_key = if let Some(enc) = stored.api_key_enc.as_deref() {
-            decrypt_secret(enc).unwrap_or_default()
+            match decrypt_secret(enc) {
+                Some(k) => k,
+                None => {
+                    api_key_decrypt_failed = true;
+                    raw_api_key_enc = Some(enc.to_string());
+                    String::new()
+                }
+            }
         } else if let Some(plain) = stored.api_key {
             needs_migration = true;
             plain
@@ -324,8 +344,17 @@ impl Config {
             return None;
         }
 
+        let mut fly_api_key_decrypt_failed = false;
+        let mut raw_fly_api_key_enc = None;
         let fly_api_key = if let Some(enc) = stored.fly_api_key_enc.as_deref() {
-            decrypt_secret(enc).filter(|s| !s.trim().is_empty())
+            match decrypt_secret(enc) {
+                Some(k) => (!k.trim().is_empty()).then_some(k),
+                None => {
+                    fly_api_key_decrypt_failed = true;
+                    raw_fly_api_key_enc = Some(enc.to_string());
+                    None
+                }
+            }
         } else if let Some(plain) = stored.fly_api_key {
             needs_migration = true;
             if plain.trim().is_empty() {
@@ -413,6 +442,10 @@ impl Config {
             api_key,
             wolkyen_key_skipped: stored.wolkyen_key_skipped,
             fly_api_key,
+            api_key_decrypt_failed,
+            fly_api_key_decrypt_failed,
+            raw_api_key_enc,
+            raw_fly_api_key_enc,
             model: normalized_model,
             reasoning_effort,
             lite_speed_mode,
@@ -461,14 +494,14 @@ impl Config {
         }
 
         let api_key_enc = if self.api_key.trim().is_empty() {
-            None
+            self.raw_api_key_enc.clone()
         } else {
             Some(encrypt_secret(self.api_key.trim())?)
         };
 
         let fly_api_key_enc = match self.fly_api_key.as_deref().map(str::trim) {
             Some(k) if !k.is_empty() => Some(encrypt_secret(k)?),
-            _ => None,
+            _ => self.raw_fly_api_key_enc.clone(),
         };
 
         let stored = StoredConfig {
@@ -690,6 +723,32 @@ mod tests {
         assert!(loaded.has_local_configured());
         assert_eq!(loaded.model, "local");
         assert_eq!(loaded.local_active_backend, Some(LocalBackend::Cuda));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undecryptable_api_key_is_flagged_and_preserved_on_save() {
+        let dir = std::env::temp_dir().join(format!("pluto_cfg_dec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let bad_enc = "enc:v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBBBB";
+        let raw_json = format!(
+            r#"{{ "api_key_enc": "{bad_enc}", "local_onboarding_done": true, "model": "local" }}"#
+        );
+        fs::write(&path, raw_json).unwrap();
+
+        let loaded = Config::load_from_path(&path).expect("local config should still load");
+        assert!(loaded.api_key.is_empty());
+        assert!(loaded.api_key_decrypt_failed);
+        assert_eq!(loaded.raw_api_key_enc.as_deref(), Some(bad_enc));
+
+        // Saving unrelated changes must preserve the original encrypted blob
+        loaded.save_to_path(&path).unwrap();
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains(bad_enc));
 
         let _ = fs::remove_dir_all(&dir);
     }

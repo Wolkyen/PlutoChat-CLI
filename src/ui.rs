@@ -407,15 +407,19 @@ fn draw_local_setup(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "RAM"
             };
+            let mem_label = if avail_mib == 0 && st.target_backend.is_gpu() {
+                "VRAM unknown".to_string()
+            } else {
+                format!("available {mem_kind}: {:.1} GiB", avail_mib as f64 / 1024.0)
+            };
             lines.push(Line::from(format!(
-                "Select a Q4_K_M model (available {mem_kind}: {:.1} GiB · all include 64k Q8 KV + 16k max output):",
-                avail_mib as f64 / 1024.0
+                "Select a Q4_K_M model ({mem_label} · all include 64k Q8 KV + 16k max output):"
             )));
             lines.push(Line::default());
 
             for (idx, spec) in LOCAL_MODELS.iter().enumerate() {
                 let selected = idx == st.manual_index;
-                let fits = local::model_fits_memory(spec, avail_mib);
+                let fits = avail_mib > 0 && local::model_fits_memory(spec, avail_mib);
                 let prefix = if selected {
                     Span::styled("> ", primary_style)
                 } else {
@@ -426,7 +430,12 @@ fn draw_local_setup(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default()
                 };
-                let fit_span = if fits {
+                let fit_span = if avail_mib == 0 && st.target_backend.is_gpu() {
+                    Span::styled(
+                        format!("min {:.1} GiB", spec.min_avail_gib()),
+                        muted_style,
+                    )
+                } else if fits {
                     Span::styled("fits", ok_style)
                 } else {
                     Span::styled(

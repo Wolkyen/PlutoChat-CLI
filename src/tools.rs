@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -7,6 +8,20 @@ use tokio::process::Command;
 const MAX_OUTPUT_CHARS: usize = 8000;
 const MAX_FETCH_CHARS: usize = 2000;
 const MAX_FETCH_RAW_BYTES: usize = 512 * 1024;
+const MAX_FETCH_REDIRECTS: usize = 5;
+
+fn no_redirect_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("plutochat/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 /// Execute a shell command. `timeout_secs == None` means infinite (no timeout).
 /// `kill_on_drop(true)` ensures cancelling via Esc/Ctrl+C or timeout terminates the child process.
@@ -56,66 +71,104 @@ pub async fn run_bash(command: String, timeout_secs: Option<u64>) -> String {
     }
 }
 
+/// Validate URL scheme, literal host, and resolved DNS records against private/local IPs.
+async fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "error: unsupported URL scheme '{other}' (only http/https allowed)"
+            ));
+        }
+    }
+
+    let Some(host) = url.host_str() else {
+        return Err("error: URL is missing a host".to_string());
+    };
+    if is_blocked_host(host) {
+        return Err("error: fetching local or private network addresses is blocked".to_string());
+    }
+
+    let port = url.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            if is_private_ip(addr.ip()) {
+                return Err(
+                    "error: fetching local or private network addresses is blocked".to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fetch clean plain text from an HTTP/HTTPS URL, stripping HTML, scripts, styles,
 /// images, videos, SVGs, and other non-text elements, strictly capped at 2000 chars.
-pub async fn web_fetch(client: reqwest::Client, raw_url: String) -> String {
+pub async fn web_fetch(fallback_client: reqwest::Client, raw_url: String) -> String {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return "error: empty URL".to_string();
     }
 
-    let url = match reqwest::Url::parse(trimmed) {
+    let mut current_url = match reqwest::Url::parse(trimmed) {
         Ok(u) => u,
-        Err(_) => {
-            // Try adding https:// if user/model omitted scheme
-            match reqwest::Url::parse(&format!("https://{trimmed}")) {
+        Err(_) => match reqwest::Url::parse(&format!("https://{trimmed}")) {
+            Ok(u) => u,
+            Err(e) => return format!("error: invalid URL ({e})"),
+        },
+    };
+
+    let client = no_redirect_client().unwrap_or(&fallback_client);
+    let mut hops = 0usize;
+
+    let resp = loop {
+        if let Err(err) = validate_public_url(&current_url).await {
+            return err;
+        }
+
+        let r = match tokio::time::timeout(
+            Duration::from_secs(20),
+            client
+                .get(current_url.clone())
+                .header(
+                    "Accept",
+                    "text/html, text/plain, application/json;q=0.9, */*;q=0.1",
+                )
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return format!("error: failed to fetch URL: {e}"),
+            Err(_) => return "error: fetch timed out after 20s".to_string(),
+        };
+
+        if r.status().is_redirection() {
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return format!("error: redirect without Location header from {}", current_url);
+            };
+            if hops >= MAX_FETCH_REDIRECTS {
+                return "error: too many redirects".to_string();
+            }
+            let next_url = match current_url.join(loc) {
                 Ok(u) => u,
-                Err(e) => return format!("error: invalid URL ({e})"),
-            }
+                Err(e) => return format!("error: invalid redirect URL ({e})"),
+            };
+            hops += 1;
+            current_url = next_url;
+            continue;
         }
+
+        break r;
     };
 
-    match url.scheme() {
-        "http" | "https" => {}
-        other => return format!("error: unsupported URL scheme '{other}' (only http/https allowed)"),
-    }
-
-    let Some(host) = url.host_str() else {
-        return "error: URL is missing a host".to_string();
-    };
-    if is_blocked_host(host) {
-        return "error: fetching local or private network addresses is blocked".to_string();
-    }
-
-    // Resolve DNS and reject private/loopback/link-local targets (SSRF guard)
-    let port = url.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-        for addr in addrs {
-            if is_private_ip(addr.ip()) {
-                return "error: fetching local or private network addresses is blocked".to_string();
-            }
-        }
-    }
-
-    let resp = match tokio::time::timeout(
-        Duration::from_secs(20),
-        client
-            .get(url.clone())
-            .header("Accept", "text/html, text/plain, application/json;q=0.9, */*;q=0.1")
-            .send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return format!("error: failed to fetch URL: {e}"),
-        Err(_) => return "error: fetch timed out after 20s".to_string(),
-    };
-
-    // Re-check final URL after any HTTP redirects
-    if let Some(final_host) = resp.url().host_str() {
-        if is_blocked_host(final_host) {
-            return "error: redirect to local or private network address blocked".to_string();
-        }
+    // Final safety check on response URL
+    if let Err(err) = validate_public_url(resp.url()).await {
+        return err;
     }
 
     let status = resp.status();
@@ -210,6 +263,9 @@ fn is_private_ip(ip: IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -476,4 +532,19 @@ fn cap_chars(s: &str, max: usize) -> String {
         return s.to_string();
     }
     s.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_ipv4_mapped_ipv6_private_addresses() {
+        assert!(is_private_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(is_private_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("::ffff:192.168.1.5".parse().unwrap()));
+        assert!(!is_private_ip("::ffff:8.8.8.8".parse().unwrap()));
+        assert!(is_blocked_host("[::ffff:127.0.0.1]"));
+    }
 }

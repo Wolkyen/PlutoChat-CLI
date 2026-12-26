@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach binaries to (e.g. v0.1.6)"
+        description: "Existing release tag to build and attach binaries to (e.g. v0.2.1)"
         required: true
-        default: "v0.1.6"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -23,14 +23,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            asset_suffix: linux-x86_64
-            bin_ext: ""
-            apt_pkg: ""
-            linker: ""
-            cc: ""
-            ar: ""
-          - os: ubuntu-22.04
             target: i686-unknown-linux-gnu
             asset_suffix: linux-i686
             bin_ext: ""
@@ -38,14 +30,6 @@ jobs:
             linker: i686-linux-gnu-gcc
             cc: i686-linux-gnu-gcc
             ar: i686-linux-gnu-ar
-          - os: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
-            asset_suffix: linux-arm64
-            bin_ext: ""
-            apt_pkg: gcc-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
-            cc: aarch64-linux-gnu-gcc
-            ar: aarch64-linux-gnu-ar
           - os: ubuntu-22.04
             target: armv7-unknown-linux-gnueabihf
             asset_suffix: linux-armv7

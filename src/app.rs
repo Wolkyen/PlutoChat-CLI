@@ -196,6 +196,10 @@ pub struct App {
     pub api_key: String,
     pub wolkyen_key_skipped: bool,
     pub fly_api_key: Option<String>,
+    api_key_decrypt_failed: bool,
+    fly_api_key_decrypt_failed: bool,
+    raw_api_key_enc: Option<String>,
+    raw_fly_api_key_enc: Option<String>,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
     pub lite_speed_mode: SpeedMode,
@@ -351,6 +355,10 @@ impl App {
             api_key: cfg.api_key,
             wolkyen_key_skipped: cfg.wolkyen_key_skipped,
             fly_api_key: cfg.fly_api_key,
+            api_key_decrypt_failed: cfg.api_key_decrypt_failed,
+            fly_api_key_decrypt_failed: cfg.fly_api_key_decrypt_failed,
+            raw_api_key_enc: cfg.raw_api_key_enc,
+            raw_fly_api_key_enc: cfg.raw_fly_api_key_enc,
             model: cfg.model.clone(),
             reasoning_effort: cfg.reasoning_effort,
             lite_speed_mode: cfg.lite_speed_mode,
@@ -469,6 +477,19 @@ impl App {
             app.model = LOCAL_MODEL_ID.to_string();
         }
 
+        if app.api_key_decrypt_failed {
+            app.messages.push(ChatItem::Error(
+                "Saved Wolkyen API key could not be decrypted on this device (preserved on disk). Run /key to replace it."
+                    .to_string(),
+            ));
+        }
+        if app.fly_api_key_decrypt_failed {
+            app.messages.push(ChatItem::Error(
+                "Saved Fly API key could not be decrypted on this device (preserved on disk). Run /fly to replace it or /fly clear to remove it."
+                    .to_string(),
+            ));
+        }
+
         app
     }
 
@@ -477,6 +498,10 @@ impl App {
             api_key: self.api_key.clone(),
             wolkyen_key_skipped: self.wolkyen_key_skipped,
             fly_api_key: self.fly_api_key.clone(),
+            api_key_decrypt_failed: self.api_key_decrypt_failed,
+            fly_api_key_decrypt_failed: self.fly_api_key_decrypt_failed,
+            raw_api_key_enc: self.raw_api_key_enc.clone(),
+            raw_fly_api_key_enc: self.raw_fly_api_key_enc.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort,
             lite_speed_mode: self.lite_speed_mode,
@@ -868,7 +893,8 @@ impl App {
             LocalSetupMode::InstallCpuForToggle | LocalSetupMode::CpuRamFallbackPick => {
                 LocalBackend::Cpu
             }
-            _ => hardware.primary_backend(),
+            LocalSetupMode::ResetModel => self.effective_local_backend(),
+            LocalSetupMode::Onboarding => hardware.primary_backend(),
         };
 
         let default_llama = match target_backend {
@@ -1078,9 +1104,20 @@ impl App {
                 let dir = local::expand_user_path(raw);
                 st.chosen_models_dir = dir.clone();
                 let avail_mib = st.hardware.memory_for_backend_mib(st.target_backend);
-                st.recommended_model = local::recommend_model(avail_mib);
+                st.recommended_model = if avail_mib > 0 {
+                    local::recommend_model(avail_mib)
+                } else {
+                    None
+                };
                 if st.recommended_model.is_some() {
                     st.step = LocalSetupStep::ModelRecommend;
+                } else if avail_mib == 0 && st.target_backend.is_gpu() {
+                    st.notice = Some(
+                        "Could not detect dedicated GPU VRAM automatically. Please pick a model manually based on your GPU's VRAM (64k Q8 KV cache budgets shown below)."
+                            .to_string(),
+                    );
+                    st.manual_index = 1;
+                    st.step = LocalSetupStep::ModelManual;
                 } else {
                     st.notice = Some(format!(
                         "Available memory ({:.1} GiB) is below the 2.8 GiB minimum (incl. 64k Q8 KV + 1 GiB headroom). You may pick manually or press Esc to skip.",
@@ -1556,6 +1593,8 @@ impl App {
         match self.settings_index {
             1 => {
                 self.fly_api_key = None;
+                self.fly_api_key_decrypt_failed = false;
+                self.raw_fly_api_key_enc = None;
                 self.settings_notice = Some("Fly API key cleared".to_string());
             }
             2 => {
@@ -1810,9 +1849,13 @@ impl App {
                     KeyTarget::Pluto => {
                         self.api_key = key;
                         self.wolkyen_key_skipped = false;
+                        self.api_key_decrypt_failed = false;
+                        self.raw_api_key_enc = None;
                     }
                     KeyTarget::Fly => {
                         self.fly_api_key = Some(key);
+                        self.fly_api_key_decrypt_failed = false;
+                        self.raw_fly_api_key_enc = None;
                         self.web_search_enabled = true;
                     }
                 }
@@ -1976,6 +2019,8 @@ impl App {
             }
             "/fly clear" => {
                 self.fly_api_key = None;
+                self.fly_api_key_decrypt_failed = false;
+                self.raw_fly_api_key_enc = None;
                 let _ = self.save_config();
                 self.messages
                     .push(ChatItem::ToolNote("web search disabled".to_string()));
@@ -2096,6 +2141,16 @@ impl App {
                 });
                 return;
             }
+        }
+
+        // Reject unrecognized slash commands instead of forwarding them to the model.
+        // Allow file paths like `/home/user/file.txt` where the first token has a second `/`.
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        if trimmed.starts_with('/') && !first_tok[1..].contains('/') {
+            self.messages
+                .push(ChatItem::Error("invalid command".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
         }
 
         let clean = raw.trim_end().to_string();
@@ -3232,5 +3287,43 @@ mod tests {
         cfg.local_model_id = Some("lfm3-1.7b".to_string());
         let app_lfm = App::new(Some(cfg));
         assert!(!app_lfm.active_model_supports_effort());
+    }
+
+    #[tokio::test]
+    async fn invalid_slash_command_not_sent_to_model() {
+        let mut app = App::new(Some(test_cfg()));
+        app.input.insert_str("/foobar");
+        app.submit_message();
+        assert!(!app.is_streaming);
+        assert!(app.api_history.is_empty());
+        assert!(matches!(
+            app.messages.last(),
+            Some(ChatItem::Error(s)) if s == "invalid command"
+        ));
+
+        app.input.insert_str("/local unknown");
+        app.submit_message();
+        assert!(!app.is_streaming);
+        assert!(app.api_history.is_empty());
+        assert!(matches!(
+            app.messages.last(),
+            Some(ChatItem::Error(s)) if s == "invalid command"
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_reset_uses_active_cpu_backend() {
+        let mut cfg = test_cfg();
+        cfg.local_gpu_backend = Some(LocalBackend::Cuda);
+        cfg.local_active_backend = Some(LocalBackend::Cpu);
+        cfg.local_llama_dir = Some("/opt/llama-cuda".to_string());
+        cfg.local_llama_cpu_dir = Some("/opt/llama-cpu".to_string());
+        cfg.local_model_id = Some("spark-x2.6-4b".to_string());
+        cfg.local_model_path = Some("/opt/model.gguf".to_string());
+
+        let mut app = App::new(Some(cfg));
+        app.begin_local_setup(LocalSetupMode::ResetModel, true);
+        let st = app.local_setup.as_ref().expect("local setup open");
+        assert_eq!(st.target_backend, LocalBackend::Cpu);
     }
 }

@@ -204,6 +204,8 @@ impl HardwareInfo {
                     return gpu.vram_total_mib.saturating_sub(256);
                 }
             }
+            // Never silently fall back to system RAM when GPU VRAM is unknown
+            return 0;
         }
         self.ram_avail_mib
     }
@@ -230,7 +232,7 @@ impl HardwareInfo {
                 ram_tot
             ),
             Some(gpu) => format!(
-                "Dedicated GPU: {} ({}) · RAM: {:.1}/{:.1} GiB avail",
+                "Dedicated GPU: {} ({}, VRAM unknown) · RAM: {:.1}/{:.1} GiB avail",
                 gpu.name,
                 gpu.backend.display(),
                 ram_gb,
@@ -625,16 +627,332 @@ fn parse_vulkaninfo_summary(text: &str) -> Option<DedicatedGpu> {
     best
 }
 
-fn lookup_vram_for_vendor(_vendor: GpuVendor) -> (u64, u64) {
+fn lookup_vram_for_vendor(vendor: GpuVendor) -> (u64, u64) {
+    // 1. Linux DRM sysfs matched strictly to `vendor`
     #[cfg(target_os = "linux")]
-    {
-        if let Some(gpu) = detect_linux_drm_dedicated_gpu() {
-            if GpuVendor::from_name(&gpu.name) == _vendor || gpu.vram_total_mib > 0 {
-                return (gpu.vram_total_mib, gpu.vram_avail_mib);
+    if let Some((tot, avail)) = lookup_linux_drm_vram_for_vendor(vendor) {
+        if tot > 0 {
+            return (tot, if avail > 0 { avail } else { tot.saturating_sub(256) });
+        }
+    }
+
+    // 2. Vendor-specific CLI fallbacks (AMD `rocm-smi`, Intel `xpu-smi`)
+    match vendor {
+        GpuVendor::Amd => {
+            if let Some((tot, avail)) = detect_amd_rocm_smi_vram() {
+                return (tot, avail);
+            }
+        }
+        GpuVendor::Intel => {
+            if let Some((tot, avail)) = detect_intel_xpu_smi_vram() {
+                return (tot, avail);
+            }
+        }
+        _ => {}
+    }
+
+    // 3. Vulkan device-local heap fallback (works across Linux & Windows for AMD/Intel)
+    if let Some((tot, avail)) = detect_vulkan_heap_vram_for_vendor(vendor) {
+        return (tot, avail);
+    }
+
+    (0, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_linux_drm_vram_for_vendor(target_vendor: GpuVendor) -> Option<(u64, u64)> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut best_tot = 0u64;
+    let mut best_avail = 0u64;
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if !fname_str.starts_with("card") || fname_str.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let vendor_hex = fs::read_to_string(dev.join("vendor"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let vendor = GpuVendor::from_pci_id(&vendor_hex);
+        if vendor != target_vendor {
+            continue;
+        }
+
+        let slot = fs::read_link(&dev)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+        let pci_bus = slot.as_deref().and_then(parse_pci_bus_number);
+
+        // Skip Intel root-bus iGPUs (bus 0) so we never attribute iGPU info to a discrete GPU
+        if vendor == GpuVendor::Intel && pci_bus == Some(0) {
+            continue;
+        }
+
+        let (tot_bytes, used_bytes) = match vendor {
+            GpuVendor::Amd => {
+                let tot = fs::read_to_string(dev.join("mem_info_vram_total"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let used = fs::read_to_string(dev.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                (tot, used)
+            }
+            GpuVendor::Intel => {
+                let tot = fs::read_to_string(dev.join("lmem_total_bytes"))
+                    .or_else(|_| fs::read_to_string(dev.join("gt/gt0/lmem_total_bytes")))
+                    .or_else(|_| fs::read_to_string(entry.path().join("gt/gt0/lmem_total_bytes")))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let used = fs::read_to_string(dev.join("lmem_used_bytes"))
+                    .or_else(|_| fs::read_to_string(dev.join("gt/gt0/lmem_used_bytes")))
+                    .or_else(|_| fs::read_to_string(entry.path().join("gt/gt0/lmem_used_bytes")))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                (tot, used)
+            }
+            _ => (0, 0),
+        };
+
+        let mut tot_mib = tot_bytes / (1024 * 1024);
+        if tot_mib == 0 && pci_bus.map(|b| b > 0).unwrap_or(false) {
+            tot_mib = largest_pci_bar_mib(&dev.join("resource"));
+        }
+        // Ignore small carved-out AMD APU UMA regions
+        if vendor == GpuVendor::Amd && tot_mib > 0 && tot_mib < 2500 {
+            continue;
+        }
+        let avail_mib = if tot_bytes > 0 {
+            tot_bytes.saturating_sub(used_bytes) / (1024 * 1024)
+        } else {
+            tot_mib.saturating_sub(256)
+        };
+
+        if tot_mib > best_tot {
+            best_tot = tot_mib;
+            best_avail = avail_mib;
+        }
+    }
+
+    (best_tot > 0).then_some((best_tot, best_avail))
+}
+
+/// AMD-specific VRAM fallback via `rocm-smi --showmeminfo vram --json`.
+fn detect_amd_rocm_smi_vram() -> Option<(u64, u64)> {
+    let out = Command::new("rocm-smi")
+        .args(["--showmeminfo", "vram", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_rocm_smi_vram(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_rocm_smi_vram(text: &str) -> Option<(u64, u64)> {
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = val.as_object()?;
+    let mut best_tot = 0u64;
+    let mut best_avail = 0u64;
+
+    for (_card, info) in obj {
+        let Some(m) = info.as_object() else {
+            continue;
+        };
+        let tot_b = m
+            .get("VRAM Total Memory (B)")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .unwrap_or(0);
+        let used_b = m
+            .get("VRAM Total Used Memory (B)")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .unwrap_or(0);
+        let tot_mib = tot_b / (1024 * 1024);
+        if tot_mib >= 2500 && tot_mib > best_tot {
+            best_tot = tot_mib;
+            best_avail = tot_b.saturating_sub(used_b) / (1024 * 1024);
+        }
+    }
+
+    (best_tot > 0).then_some((best_tot, best_avail))
+}
+
+/// Intel-specific VRAM fallback via `xpu-smi discovery --json`.
+fn detect_intel_xpu_smi_vram() -> Option<(u64, u64)> {
+    let out = Command::new("xpu-smi")
+        .args(["discovery", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_xpu_smi_vram(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_xpu_smi_vram(text: &str) -> Option<(u64, u64)> {
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let list = val.get("device_list")?.as_array()?;
+    let mut best_tot = 0u64;
+    let mut best_avail = 0u64;
+
+    for dev in list {
+        let tot_bytes = dev
+            .get("max_mem_alloc_size_byte")
+            .or_else(|| dev.get("memory_physical_size_byte"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .unwrap_or(0);
+        let phys_bytes = dev
+            .get("memory_physical_size_byte")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .unwrap_or(tot_bytes);
+        let tot_mib = phys_bytes / (1024 * 1024);
+        if tot_mib >= 1500 && tot_mib > best_tot {
+            best_tot = tot_mib;
+            let free_mib = dev
+                .get("memory_free_size_byte")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+                .map(|b| b / (1024 * 1024))
+                .unwrap_or_else(|| tot_mib.saturating_sub(256));
+            best_avail = free_mib;
+        }
+    }
+
+    (best_tot > 0).then_some((best_tot, best_avail))
+}
+
+/// Vendor-agnostic Vulkan heap fallback parsing full `vulkaninfo` output for
+/// `MEMORY_HEAP_DEVICE_LOCAL_BIT` on the matching discrete GPU vendor.
+fn detect_vulkan_heap_vram_for_vendor(vendor: GpuVendor) -> Option<(u64, u64)> {
+    let out = Command::new("vulkaninfo")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_vulkaninfo_heap_vram(&String::from_utf8_lossy(&out.stdout), vendor)
+}
+
+fn parse_vulkaninfo_heap_vram(text: &str, target_vendor: GpuVendor) -> Option<(u64, u64)> {
+    let mut cur_vendor: Option<GpuVendor> = None;
+    let mut cur_is_discrete = false;
+    let mut in_heaps = false;
+    let mut cur_heap_size_bytes: u64 = 0;
+    let mut cur_heap_device_local = false;
+    let mut best_for_gpu: u64 = 0;
+    let mut best_tot_mib: u64 = 0;
+
+    let flush_heap = |size_b: u64,
+                      is_dev_local: bool,
+                      vendor: Option<GpuVendor>,
+                      is_discrete: bool,
+                      best_for_gpu: &mut u64| {
+        if is_discrete && vendor == Some(target_vendor) && is_dev_local && size_b > *best_for_gpu {
+            *best_for_gpu = size_b;
+        }
+    };
+
+    let flush_gpu = |best_for_gpu: &mut u64, best_tot_mib: &mut u64| {
+        let mib = *best_for_gpu / (1024 * 1024);
+        if mib >= 1500 && mib > *best_tot_mib {
+            *best_tot_mib = mib;
+        }
+        *best_for_gpu = 0;
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("GPU") && line.ends_with(':') {
+            flush_heap(
+                cur_heap_size_bytes,
+                cur_heap_device_local,
+                cur_vendor,
+                cur_is_discrete,
+                &mut best_for_gpu,
+            );
+            flush_gpu(&mut best_for_gpu, &mut best_tot_mib);
+            cur_vendor = None;
+            cur_is_discrete = false;
+            in_heaps = false;
+            cur_heap_size_bytes = 0;
+            cur_heap_device_local = false;
+            continue;
+        }
+        if line.starts_with("memoryHeaps:") {
+            in_heaps = true;
+            continue;
+        }
+        if in_heaps && line.starts_with("memoryTypes:") {
+            flush_heap(
+                cur_heap_size_bytes,
+                cur_heap_device_local,
+                cur_vendor,
+                cur_is_discrete,
+                &mut best_for_gpu,
+            );
+            in_heaps = false;
+            cur_heap_size_bytes = 0;
+            cur_heap_device_local = false;
+            continue;
+        }
+        if in_heaps && line.starts_with("memoryHeaps[") {
+            flush_heap(
+                cur_heap_size_bytes,
+                cur_heap_device_local,
+                cur_vendor,
+                cur_is_discrete,
+                &mut best_for_gpu,
+            );
+            cur_heap_size_bytes = 0;
+            cur_heap_device_local = false;
+            continue;
+        }
+        if in_heaps && line.contains("MEMORY_HEAP_DEVICE_LOCAL_BIT") {
+            cur_heap_device_local = true;
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "vendorID" => cur_vendor = Some(GpuVendor::from_pci_id(val)),
+                "deviceType" => {
+                    cur_is_discrete = val.contains("PHYSICAL_DEVICE_TYPE_DISCRETE_GPU");
+                }
+                "size" if in_heaps => {
+                    cur_heap_size_bytes = parse_first_u64(val);
+                }
+                "flags" if in_heaps => {
+                    if val.contains("MEMORY_HEAP_DEVICE_LOCAL_BIT") {
+                        cur_heap_device_local = true;
+                    }
+                }
+                _ => {}
             }
         }
     }
-    (0, 0)
+    flush_heap(
+        cur_heap_size_bytes,
+        cur_heap_device_local,
+        cur_vendor,
+        cur_is_discrete,
+        &mut best_for_gpu,
+    );
+    flush_gpu(&mut best_for_gpu, &mut best_tot_mib);
+
+    (best_tot_mib > 0).then_some((best_tot_mib, best_tot_mib.saturating_sub(256)))
 }
 
 #[cfg(target_os = "linux")]
@@ -1649,11 +1967,7 @@ impl LlamaServerManager {
 
         #[cfg(target_os = "linux")]
         {
-            let mut lib_dirs = Vec::new();
-            if let Some(parent) = server_bin.parent() {
-                lib_dirs.push(parent.to_string_lossy().to_string());
-            }
-            lib_dirs.push(install_dir.to_string_lossy().to_string());
+            let mut lib_dirs = collect_lib_dirs(server_bin, install_dir);
             if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
                 if !existing.is_empty() {
                     lib_dirs.push(existing);
@@ -1664,17 +1978,24 @@ impl LlamaServerManager {
 
         #[cfg(target_os = "macos")]
         {
-            let mut lib_dirs = Vec::new();
-            if let Some(parent) = server_bin.parent() {
-                lib_dirs.push(parent.to_string_lossy().to_string());
-            }
-            lib_dirs.push(install_dir.to_string_lossy().to_string());
+            let mut lib_dirs = collect_lib_dirs(server_bin, install_dir);
             if let Ok(existing) = std::env::var("DYLD_LIBRARY_PATH") {
                 if !existing.is_empty() {
                     lib_dirs.push(existing);
                 }
             }
             cmd.env("DYLD_LIBRARY_PATH", lib_dirs.join(":"));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut lib_dirs = collect_lib_dirs(server_bin, install_dir);
+            if let Ok(existing) = std::env::var("PATH") {
+                if !existing.is_empty() {
+                    lib_dirs.push(existing);
+                }
+            }
+            cmd.env("PATH", lib_dirs.join(";"));
         }
 
         #[cfg(target_os = "linux")]
@@ -1721,11 +2042,35 @@ impl LlamaServerManager {
     /// Cleanly stop `llama-server` and release VRAM/RAM immediately.
     pub fn unload(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let pid = child.id();
-            let _ = child.start_kill();
-            let _ = child.try_wait();
-            if let Some(p) = pid {
-                force_kill_pid(p);
+            // If already exited, just clear state without signalling any possibly-reused PID
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.clear_dead();
+                return;
+            }
+
+            #[cfg(unix)]
+            {
+                if let Some(pid) = child.id() {
+                    send_unix_signal(pid, 15); // SIGTERM first for graceful VRAM release
+                }
+                let mut exited = false;
+                for _ in 0..40 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !exited {
+                    let _ = child.start_kill(); // SIGKILL fallback only if still running
+                    let _ = child.try_wait();
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let _ = child.start_kill();
+                let _ = child.try_wait();
             }
         }
         self.clear_dead();
@@ -1755,6 +2100,16 @@ pub fn emergency_kill_llama_server() {
     }
 }
 
+#[cfg(unix)]
+fn send_unix_signal(pid: u32, sig: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        let _ = kill(pid as i32, sig);
+    }
+}
+
 fn force_kill_pid(pid: u32) {
     #[cfg(unix)]
     {
@@ -1763,7 +2118,15 @@ fn force_kill_pid(pid: u32) {
         }
         unsafe {
             let _ = kill(pid as i32, 15);
-            let _ = kill(pid as i32, 9);
+            for _ in 0..10 {
+                if kill(pid as i32, 0) != 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if kill(pid as i32, 0) == 0 {
+                let _ = kill(pid as i32, 9);
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -1774,6 +2137,40 @@ fn force_kill_pid(pid: u32) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+/// Collect `server_bin`'s directory, `install_dir`, and subdirectories of `install_dir`
+/// (up to depth 2) so sibling runtime folders like `cudart-*` are always found.
+pub fn collect_lib_dirs(server_bin: &Path, install_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |p: &Path| {
+        let s = p.to_string_lossy().to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Some(parent) = server_bin.parent() {
+        push_unique(parent);
+    }
+    push_unique(install_dir);
+    collect_subdirs(install_dir, 2, &mut push_unique);
+    out
+}
+
+fn collect_subdirs(dir: &Path, depth: usize, push: &mut impl FnMut(&Path)) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            push(&p);
+            collect_subdirs(&p, depth - 1, push);
+        }
     }
 }
 
@@ -1925,5 +2322,72 @@ GPU0:
 
         let lf = find_local_model("lfm3-1.7b").unwrap();
         assert!(!lf.supports_effort());
+    }
+
+    #[test]
+    fn unknown_gpu_vram_does_not_fallback_to_system_ram() {
+        let hw = HardwareInfo {
+            dedicated_gpu: Some(DedicatedGpu {
+                name: "AMD Discrete GPU".to_string(),
+                backend: LocalBackend::Vulkan,
+                vram_total_mib: 0,
+                vram_avail_mib: 0,
+            }),
+            ram_total_mib: 32 * 1024,
+            ram_avail_mib: 24 * 1024,
+        };
+        assert_eq!(hw.memory_for_backend_mib(LocalBackend::Vulkan), 0);
+        assert_eq!(hw.memory_for_backend_mib(LocalBackend::Cpu), 24 * 1024);
+        assert!(hw.summary_line().contains("VRAM unknown"));
+    }
+
+    #[test]
+    fn vendor_specific_vram_parsers_work() {
+        let rocm = r#"{ "card0": { "VRAM Total Memory (B)": "17163091968", "VRAM Total Used Memory (B)": "1073741824" } }"#;
+        let (tot, avail) = parse_rocm_smi_vram(rocm).expect("rocm-smi VRAM");
+        assert!(tot > 16000 && avail > 14000 && avail < tot);
+
+        let xpu = r#"{ "device_list": [ { "memory_physical_size_byte": 12884901888, "memory_free_size_byte": 11811160064 } ] }"#;
+        let (tot, avail) = parse_xpu_smi_vram(xpu).expect("xpu-smi VRAM");
+        assert_eq!(tot, 12288);
+        assert_eq!(avail, 11264);
+
+        let vk = r#"
+GPU0:
+    vendorID = 0x1002
+    deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+    memoryHeaps: count = 2
+        memoryHeaps[0]:
+            size = 8589934592 (0x200000000) (8.00 GiB)
+            flags = count = 1
+                MEMORY_HEAP_DEVICE_LOCAL_BIT
+        memoryHeaps[1]:
+            size = 16777216000 (15.62 GiB)
+            flags = count = 0
+    memoryTypes: count = 4
+"#;
+        let (tot, _) =
+            parse_vulkaninfo_heap_vram(vk, GpuVendor::Amd).expect("vulkaninfo heap VRAM");
+        assert_eq!(tot, 8192);
+        assert!(parse_vulkaninfo_heap_vram(vk, GpuVendor::Intel).is_none());
+    }
+
+    #[test]
+    fn collect_lib_dirs_includes_sibling_cudart_subdir() {
+        let base = std::env::temp_dir().join(format!("pluto_libdirs_{}", std::process::id()));
+        let bin_dir = base.join("llama-b13710");
+        let cudart_dir = base.join("cudart-llama-b13710-bin-ubuntu-cuda-12.8-x64");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&cudart_dir).unwrap();
+        let server_bin = bin_dir.join("llama-server");
+        fs::write(&server_bin, b"").unwrap();
+
+        let dirs = collect_lib_dirs(&server_bin, &base);
+        assert!(dirs.contains(&bin_dir.to_string_lossy().to_string()));
+        assert!(dirs.contains(&base.to_string_lossy().to_string()));
+        assert!(dirs.contains(&cudart_dir.to_string_lossy().to_string()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

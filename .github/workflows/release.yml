@@ -22,34 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            target: i686-unknown-linux-gnu
-            asset_suffix: linux-i686
-            bin_ext: ""
-            apt_pkg: gcc-i686-linux-gnu
-            linker: i686-linux-gnu-gcc
-            cc: i686-linux-gnu-gcc
-            ar: i686-linux-gnu-ar
-          - os: ubuntu-22.04
-            target: armv7-unknown-linux-gnueabihf
-            asset_suffix: linux-armv7
-            bin_ext: ""
-            apt_pkg: gcc-arm-linux-gnueabihf
-            linker: arm-linux-gnueabihf-gcc
-            cc: arm-linux-gnueabihf-gcc
-            ar: arm-linux-gnueabihf-ar
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_suffix: macos-arm64
             bin_ext: ""
-            apt_pkg: ""
-            linker: ""
-            cc: ""
-            ar: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset_suffix: windows-x86_64.exe
-            bin_ext: ".exe"
             apt_pkg: ""
             linker: ""
             cc: ""

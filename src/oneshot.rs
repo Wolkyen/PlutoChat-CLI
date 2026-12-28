@@ -1,43 +1,147 @@
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 
 use tokio::sync::mpsc;
 
-use crate::api::{self, ApiMessage, StreamEvent};
+use crate::api::{self, ApiMessage, StreamEvent, StreamUsage};
 use crate::config::Config;
 use crate::tools;
-use crate::update::prompt_yes_no;
+use crate::update;
 
 const ONESHOT_WARNING: &str =
     "This mode has bash ON and DOES NOT have a y/n aproval for commands, continue? [y/n]: ";
 
-pub async fn run_oneshot(prompt: String) -> i32 {
-    let prompt = prompt.trim().to_string();
-    if prompt.is_empty() {
-        eprintln!("Usage: pluto oneshot \"<prompt>\"");
-        return 1;
+/// Cap on piped stdin so a huge dump cannot blow up the model context.
+const MAX_STDIN_BYTES: u64 = 512 * 1024;
+
+fn fail(json: bool, msg: &str) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "ok": false, "error": msg })
+        );
+        let _ = io::stdout().flush();
+    } else {
+        eprintln!("error: {msg}");
     }
+    1
+}
+
+#[cfg(unix)]
+fn open_tty() -> io::Result<fs::File> {
+    fs::File::open("/dev/tty")
+}
+
+#[cfg(windows)]
+fn open_tty() -> io::Result<fs::File> {
+    fs::File::open("CONIN$")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_tty() -> io::Result<fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no controlling terminal on this platform",
+    ))
+}
+
+/// Read all piped stdin (when stdin is not a TTY), capped at MAX_STDIN_BYTES.
+/// Returns `None` when stdin is a terminal or carries no usable text.
+fn read_piped_stdin() -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    if let Err(e) = io::stdin()
+        .lock()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        eprintln!("warning: failed to read piped stdin: {e}");
+        return None;
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    let truncated = buf.len() as u64 > MAX_STDIN_BYTES;
+    buf.truncate(MAX_STDIN_BYTES as usize);
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if text.trim().is_empty() {
+        return None;
+    }
+    if truncated {
+        text.push_str(&format!("\n[stdin truncated at {MAX_STDIN_BYTES} bytes]"));
+    }
+    Some(text)
+}
+
+pub async fn run_oneshot(prompt: String, json: bool, assume_yes: bool) -> i32 {
+    use std::io::IsTerminal;
+
+    let stdin_is_piped = !io::stdin().is_terminal();
+    let stdin_data = if stdin_is_piped {
+        read_piped_stdin()
+    } else {
+        None
+    };
+
+    // Combine the argument prompt with piped stdin (fenced so the model treats
+    // it as data, e.g. `git diff | pluto oneshot "review this"`).
+    let arg_prompt = prompt.trim();
+    let prompt = match (arg_prompt.is_empty(), stdin_data) {
+        (true, None) => {
+            return fail(
+                json,
+                "usage: pluto oneshot [--json] [--yes] \"<prompt>\"  (or pipe text via stdin)",
+            );
+        }
+        (true, Some(data)) => data,
+        (false, None) => arg_prompt.to_string(),
+        (false, Some(data)) => format!("{arg_prompt}\n\n```\n{}\n```", data.trim()),
+    };
 
     let Some(cfg) = Config::load() else {
-        eprintln!("No Wolkyen API key configured. Run 'pluto' first to set up your key.");
-        return 1;
+        return fail(
+            json,
+            "No Wolkyen API key configured. Run 'pluto' first to set up your key.",
+        );
     };
 
     if cfg.api_key.trim().is_empty() {
-        eprintln!("No Wolkyen API key configured. Run 'pluto' and use /key to set one.");
-        return 1;
+        return fail(
+            json,
+            "No Wolkyen API key configured. Run 'pluto' and use /key to set one.",
+        );
     }
 
     if !cfg.bash_enabled {
-        eprintln!("One-shot mode requires the bash tool to be enabled in /settings.");
-        return 1;
+        return fail(
+            json,
+            "One-shot mode requires the bash tool to be enabled in /settings.",
+        );
     }
 
-    match prompt_yes_no(ONESHOT_WARNING) {
-        Ok(true) => {}
-        Ok(false) => return 0,
-        Err(e) => {
-            eprintln!("error: failed to read input: {e}");
-            return 1;
+    if !assume_yes {
+        // When stdin carries piped data it cannot also carry the y/n answer;
+        // ask on the controlling terminal instead.
+        let confirmed = if stdin_is_piped {
+            match open_tty() {
+                Ok(f) => {
+                    let mut reader = io::BufReader::new(f);
+                    update::prompt_yes_no_from(&mut reader, ONESHOT_WARNING)
+                }
+                Err(_) => {
+                    return fail(
+                        json,
+                        "cannot ask for confirmation: stdin is piped and no controlling terminal is available. Re-run with --yes to skip the check.",
+                    );
+                }
+            }
+        } else {
+            update::prompt_yes_no(ONESHOT_WARNING)
+        };
+
+        match confirmed {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(e) => return fail(json, &format!("failed to read input: {e}")),
         }
     }
 
@@ -46,18 +150,16 @@ pub async fn run_oneshot(prompt: String) -> i32 {
         .build()
     {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: failed to initialize HTTP client: {e}");
-            return 1;
-        }
+        Err(e) => return fail(json, &format!("failed to initialize HTTP client: {e}")),
     };
 
     let enable_web_search = cfg.oneshot_web_mode.uses_fly() && cfg.fly_api_key.is_some();
     let enable_web_fetch = cfg.oneshot_web_mode.uses_fetch();
-    let mut history: Vec<ApiMessage> = vec![ApiMessage::user(prompt)];
+    let mut history: Vec<ApiMessage> = vec![ApiMessage::user(prompt.clone())];
     let mut bash_rounds_used: u32 = 0;
     let mut web_rounds_used: u8 = 0;
     let mut blocked_rounds: u8 = 0;
+    let mut total_usage = StreamUsage::default();
 
     loop {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -86,7 +188,10 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                 StreamEvent::Content(chunk) => {
                     content.push_str(&chunk);
                 }
-                StreamEvent::Usage(_) => {}
+                StreamEvent::Usage(usage) => {
+                    total_usage.prompt_tokens += usage.prompt_tokens;
+                    total_usage.completion_tokens += usage.completion_tokens;
+                }
                 StreamEvent::ToolCalls(calls) => {
                     pending_calls = Some(calls);
                     break;
@@ -95,8 +200,7 @@ pub async fn run_oneshot(prompt: String) -> i32 {
                     break;
                 }
                 StreamEvent::Error(err) => {
-                    eprintln!("error: {err}");
-                    return 1;
+                    return fail(json, &err);
                 }
             }
         }
@@ -222,15 +326,34 @@ pub async fn run_oneshot(prompt: String) -> i32 {
             } else {
                 blocked_rounds += 1;
                 if blocked_rounds >= 3 {
-                    eprintln!("error: oneshot stopped after repeated tool-limit blocks.");
-                    return 1;
+                    return fail(json, "oneshot stopped after repeated tool-limit blocks.");
                 }
             }
             continue;
         }
 
         let final_answer = content.trim();
-        if !final_answer.is_empty() {
+        if json {
+            let out = serde_json::json!({
+                "ok": true,
+                "model": cfg.oneshot_model,
+                "prompt": prompt,
+                "answer": final_answer,
+                "usage": {
+                    "prompt_tokens": total_usage.prompt_tokens,
+                    "completion_tokens": total_usage.completion_tokens,
+                },
+                "tool_rounds": {
+                    "bash": bash_rounds_used,
+                    "web": web_rounds_used,
+                },
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&out).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialization failed\"}".to_string())
+            );
+            let _ = io::stdout().flush();
+        } else if !final_answer.is_empty() {
             println!("{final_answer}");
             let _ = io::stdout().flush();
         }

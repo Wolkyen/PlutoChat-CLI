@@ -18,6 +18,7 @@ use crate::local::{
 };
 use crate::theme::ThemeId;
 use crate::tools;
+use crate::sessions::{self, SessionMeta};
 use crate::undo::{self, BashUndoSnapshot, MAX_AGGREGATE_DISK_BYTES, UndoReport};
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,7 @@ pub enum Screen {
     Settings,
     OneshotSettings,
     Models,
+    Sessions,
     Chat,
 }
 
@@ -108,7 +110,7 @@ pub enum PendingConfirm {
     Undo { summary: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ChatItem {
     User(String),
     Assistant(String),
@@ -155,6 +157,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/theme", desc: "Switch UI theme", needs_arg: false },
     SlashCommand { cmd: "/retry", desc: "Regenerate the last response", needs_arg: false },
     SlashCommand { cmd: "/undo", desc: "Undo last turn & bash changes", needs_arg: false },
+    SlashCommand { cmd: "/sessions", desc: "Browse saved sessions (resume / branch / delete)", needs_arg: false },
+    SlashCommand { cmd: "/save", desc: "Name & save the current session", needs_arg: true },
+    SlashCommand { cmd: "/load", desc: "Load a saved session by name or id", needs_arg: true },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
     SlashCommand { cmd: "/key", desc: "Update Wolkyen API key", needs_arg: false },
@@ -164,7 +169,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/exit", desc: "Exit PlutoChat", needs_arg: false },
 ];
 
-pub const SETTINGS_COUNT: usize = 13;
+pub const SETTINGS_COUNT: usize = 15;
 
 const BASH_TIMEOUT_PRESETS: &[Option<u64>] = &[
     None,
@@ -212,6 +217,8 @@ pub struct App {
     pub theme: ThemeId,
     pub speed_stats_mode: SpeedStatsMode,
     pub cost_calculator_enabled: bool,
+    pub session_persistence_enabled: bool,
+    pub session_resume_on_launch: bool,
     pub oneshot_model: String,
     pub oneshot_reasoning_effort: ReasoningEffort,
     pub oneshot_speed_mode: SpeedMode,
@@ -242,6 +249,22 @@ pub struct App {
     pub oneshot_settings_index: usize,
     pub settings_notice: Option<String>,
     pub models_index: usize,
+
+    // Session persistence state
+    pub session_id: Option<String>,
+    pub session_name: Option<String>,
+    session_created_unix: u64,
+    session_last_saved_len: usize,
+    pub sessions_list: Vec<SessionMeta>,
+    pub sessions_index: usize,
+    pub sessions_pending_delete: bool,
+
+    // In-conversation search (Ctrl+F); match line indices are filled in by the UI during draw
+    pub search_active: bool,
+    pub search_input: TextInput,
+    pub search_matches: Vec<usize>,
+    pub search_current: usize,
+    pub search_scroll_request: bool,
 
     pub input: TextInput,
     pub slash_selected: usize,
@@ -371,6 +394,8 @@ impl App {
             theme: cfg.theme,
             speed_stats_mode: cfg.speed_stats_mode,
             cost_calculator_enabled: cfg.cost_calculator_enabled,
+            session_persistence_enabled: cfg.session_persistence_enabled,
+            session_resume_on_launch: cfg.session_resume_on_launch,
             oneshot_model: cfg.oneshot_model,
             oneshot_reasoning_effort: cfg.oneshot_reasoning_effort,
             oneshot_speed_mode: cfg.oneshot_speed_mode,
@@ -400,6 +425,20 @@ impl App {
             oneshot_settings_index: 0,
             settings_notice: None,
             models_index,
+
+            session_id: None,
+            session_name: None,
+            session_created_unix: 0,
+            session_last_saved_len: 0,
+            sessions_list: Vec::new(),
+            sessions_index: 0,
+            sessions_pending_delete: false,
+
+            search_active: false,
+            search_input: TextInput::new(),
+            search_matches: Vec::new(),
+            search_current: 0,
+            search_scroll_request: false,
 
             input: TextInput::new(),
             slash_selected: 0,
@@ -490,6 +529,14 @@ impl App {
             ));
         }
 
+        // Resume the most recent session on launch when enabled (never during onboarding)
+        if app.screen == Screen::Chat
+            && app.session_persistence_enabled
+            && app.session_resume_on_launch
+        {
+            app.resume_latest_session();
+        }
+
         app
     }
 
@@ -514,6 +561,8 @@ impl App {
             theme: self.theme,
             speed_stats_mode: self.speed_stats_mode,
             cost_calculator_enabled: self.cost_calculator_enabled,
+            session_persistence_enabled: self.session_persistence_enabled,
+            session_resume_on_launch: self.session_resume_on_launch,
             oneshot_model: self.oneshot_model.clone(),
             oneshot_reasoning_effort: self.oneshot_reasoning_effort,
             oneshot_speed_mode: self.oneshot_speed_mode,
@@ -1523,7 +1572,9 @@ impl App {
             9 => self.theme = self.theme.step(1),
             10 => self.speed_stats_mode = self.speed_stats_mode.toggled(),
             11 => self.cost_calculator_enabled = !self.cost_calculator_enabled,
-            12 => {
+            12 => self.session_persistence_enabled = !self.session_persistence_enabled,
+            13 => self.session_resume_on_launch = !self.session_resume_on_launch,
+            14 => {
                 self.oneshot_settings_index = 0;
                 self.screen = Screen::OneshotSettings;
             }
@@ -1580,7 +1631,13 @@ impl App {
             11 => {
                 self.cost_calculator_enabled = !self.cost_calculator_enabled;
             }
-            12 if dir > 0 => {
+            12 => {
+                self.session_persistence_enabled = !self.session_persistence_enabled;
+            }
+            13 => {
+                self.session_resume_on_launch = !self.session_resume_on_launch;
+            }
+            14 if dir > 0 => {
                 self.oneshot_settings_index = 0;
                 self.screen = Screen::OneshotSettings;
             }
@@ -1618,6 +1675,12 @@ impl App {
             }
             11 => {
                 self.cost_calculator_enabled = true;
+            }
+            12 => {
+                self.session_persistence_enabled = true;
+            }
+            13 => {
+                self.session_resume_on_launch = true;
             }
             _ => {}
         }
@@ -1768,6 +1831,15 @@ impl App {
     }
 
     pub fn clear_chat(&mut self) {
+        // Keep the cleared conversation available in /sessions, then detach identity
+        // so the next message starts a fresh session.
+        if self.session_persistence_enabled {
+            self.save_session_now();
+        }
+        self.session_id = None;
+        self.session_name = None;
+        self.session_created_unix = 0;
+        self.session_last_saved_len = 0;
         self.messages.clear();
         self.api_history.clear();
         for turn in &mut self.undo_stack {
@@ -1790,6 +1862,333 @@ impl App {
         self.active_input_tokens = 0;
         self.active_output_chars = 0;
         self.active_usage = None;
+    }
+
+    // ─────────────────────────── Session Persistence ───────────────────────────
+
+    /// Low-level writer: persist the current conversation (creates the session lazily).
+    /// No-ops when there is nothing to save. Automatic callers check the settings
+    /// toggle first; explicit commands (`/save`) always write.
+    fn save_session_now(&mut self) {
+        if self.messages.is_empty() && self.api_history.is_empty() {
+            return;
+        }
+        if self.session_id.is_none() {
+            self.session_id = Some(sessions::new_session_id());
+            self.session_created_unix = sessions::now_unix();
+        }
+        if self.session_name.is_none() {
+            let first_user = self.messages.iter().find_map(|m| match m {
+                ChatItem::User(t) => Some(t.clone()),
+                _ => None,
+            });
+            if let Some(first) = first_user {
+                self.session_name = Some(truncate_inline(&first, 40));
+            }
+        }
+        let id = self.session_id.clone().unwrap_or_default();
+        let created = if self.session_created_unix == 0 {
+            sessions::now_unix()
+        } else {
+            self.session_created_unix
+        };
+        let meta = SessionMeta {
+            id,
+            name: self.session_name.clone(),
+            created_unix: created,
+            updated_unix: sessions::now_unix(),
+            model: self.model.clone(),
+            message_count: self.messages.len(),
+        };
+        if sessions::save_session(&meta, &self.messages, &self.api_history).is_ok() {
+            self.session_created_unix = created;
+            self.session_last_saved_len = self.messages.len() + self.api_history.len();
+        }
+    }
+
+    /// Debounced auto-save driven by `on_tick`: writes only when the conversation
+    /// actually changed since the last successful save.
+    fn auto_save_session(&mut self) {
+        if !self.session_persistence_enabled {
+            return;
+        }
+        if self.messages.is_empty() && self.api_history.is_empty() {
+            return;
+        }
+        let total = self.messages.len() + self.api_history.len();
+        if self.session_id.is_some() && total == self.session_last_saved_len {
+            return;
+        }
+        self.save_session_now();
+    }
+
+    fn resume_latest_session(&mut self) {
+        let Some(meta) = sessions::latest_session() else {
+            return;
+        };
+        if let Ok(Some(data)) = sessions::load_session(&meta.id) {
+            self.messages = data.messages;
+            self.api_history = data.api_history;
+            self.session_id = Some(data.meta.id.clone());
+            self.session_name = data.meta.name.clone();
+            self.session_created_unix = data.meta.created_unix;
+            let name = data.meta.display_name().to_string();
+            self.messages.push(ChatItem::ToolNote(format!(
+                "resumed session '{name}' — /sessions to switch, /clear for a fresh start"
+            )));
+            self.session_last_saved_len = self.messages.len() + self.api_history.len();
+            self.scroll_from_bottom = 0;
+        }
+    }
+
+    /// Replace the current conversation with a saved session. The current
+    /// conversation is auto-saved first (when persistence is enabled) so nothing
+    /// is lost. `branch` loads a copy that will be saved under a new id.
+    fn load_session_into_app(&mut self, id: &str, branch: bool) -> Result<String, String> {
+        let data = sessions::load_session(id)
+            .map_err(|e| format!("failed to read session: {e}"))?
+            .ok_or_else(|| "session not found".to_string())?;
+
+        if self.session_persistence_enabled && self.session_id.as_deref() != Some(id) {
+            self.save_session_now();
+        }
+
+        // Undo snapshots reference the previous conversation's turns; drop them.
+        for turn in &mut self.undo_stack {
+            turn.cleanup_blobs();
+        }
+        self.undo_stack.clear();
+        if let Some(mut active) = self.active_bash_undo.take() {
+            active.remove_blobs();
+        }
+        self.pending_confirm = None;
+        self.pending_approval = None;
+        self.tool_queue.clear();
+        self.close_search();
+
+        self.messages = data.messages;
+        self.api_history = data.api_history;
+        if branch {
+            self.session_id = None; // next save writes a new copy
+            self.session_name = Some(format!("{} (branch)", data.meta.display_name()));
+            self.session_created_unix = 0;
+            self.session_last_saved_len = 0;
+        } else {
+            self.session_id = Some(data.meta.id.clone());
+            self.session_name = data.meta.name.clone();
+            self.session_created_unix = data.meta.created_unix;
+            self.session_last_saved_len = self.messages.len() + self.api_history.len();
+        }
+
+        self.scroll_from_bottom = 0;
+        self.current_tps = 0.0;
+        self.stream_top_tps = None;
+        self.stream_low_tps = None;
+        self.turn_top_tps = None;
+        self.turn_low_tps = None;
+        self.last_top_tps = None;
+        self.last_low_tps = None;
+        self.session_cost_usd = 0.0;
+        self.active_input_tokens = 0;
+        self.active_output_chars = 0;
+        self.active_usage = None;
+
+        let name = data.meta.display_name().to_string();
+        let note = if branch {
+            format!("branched session '{name}' — saving as a new copy")
+        } else {
+            format!("resumed session '{name}'")
+        };
+        self.messages.push(ChatItem::ToolNote(note));
+        self.scroll_from_bottom = 0;
+        Ok(name)
+    }
+
+    fn cmd_save_session(&mut self, arg: &str) {
+        let name = arg.trim();
+        if name.is_empty() {
+            self.messages
+                .push(ChatItem::Error("usage: /save <name>".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        if self.messages.is_empty() && self.api_history.is_empty() {
+            self.messages
+                .push(ChatItem::Error("nothing to save yet".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        self.session_name = Some(name.to_string());
+        self.save_session_now();
+        let suffix = if self.session_persistence_enabled {
+            ""
+        } else {
+            " (auto-save is off — re-run /save to update)"
+        };
+        self.messages
+            .push(ChatItem::ToolNote(format!("session saved as '{name}'{suffix}")));
+        self.scroll_from_bottom = 0;
+    }
+
+    fn cmd_load_session(&mut self, arg: &str) {
+        let query = arg.trim();
+        if query.is_empty() {
+            self.messages
+                .push(ChatItem::Error("usage: /load <name or id>".to_string()));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        match sessions::find_session(query) {
+            Some(meta) => {
+                if let Err(e) = self.load_session_into_app(&meta.id, false) {
+                    self.messages.push(ChatItem::Error(e));
+                }
+            }
+            None => {
+                self.messages.push(ChatItem::Error(format!(
+                    "no saved session matching '{query}' — see /sessions"
+                )));
+            }
+        }
+        self.scroll_from_bottom = 0;
+    }
+
+    // ─────────────────────────── Sessions Screen ───────────────────────────
+
+    pub fn open_sessions(&mut self) {
+        self.sessions_list = sessions::list_sessions();
+        self.sessions_index = 0;
+        self.sessions_pending_delete = false;
+        self.screen = Screen::Sessions;
+    }
+
+    pub fn close_sessions(&mut self) {
+        self.sessions_pending_delete = false;
+        self.screen = Screen::Chat;
+    }
+
+    pub fn sessions_move_up(&mut self) {
+        let len = self.sessions_list.len();
+        if len == 0 {
+            return;
+        }
+        if self.sessions_index == 0 {
+            self.sessions_index = len - 1;
+        } else {
+            self.sessions_index -= 1;
+        }
+    }
+
+    pub fn sessions_move_down(&mut self) {
+        let len = self.sessions_list.len();
+        if len == 0 {
+            return;
+        }
+        self.sessions_index = (self.sessions_index + 1) % len;
+    }
+
+    pub fn sessions_resume_selected(&mut self) {
+        let Some(meta) = self.sessions_list.get(self.sessions_index).cloned() else {
+            return;
+        };
+        self.screen = Screen::Chat;
+        if let Err(e) = self.load_session_into_app(&meta.id, false) {
+            self.messages.push(ChatItem::Error(e));
+            self.scroll_from_bottom = 0;
+        }
+    }
+
+    pub fn sessions_branch_selected(&mut self) {
+        let Some(meta) = self.sessions_list.get(self.sessions_index).cloned() else {
+            return;
+        };
+        self.screen = Screen::Chat;
+        if let Err(e) = self.load_session_into_app(&meta.id, true) {
+            self.messages.push(ChatItem::Error(e));
+            self.scroll_from_bottom = 0;
+        }
+    }
+
+    pub fn sessions_request_delete(&mut self) {
+        if !self.sessions_list.is_empty() {
+            self.sessions_pending_delete = true;
+        }
+    }
+
+    pub fn sessions_cancel_delete(&mut self) {
+        self.sessions_pending_delete = false;
+    }
+
+    pub fn sessions_confirm_delete(&mut self) {
+        self.sessions_pending_delete = false;
+        let Some(meta) = self.sessions_list.get(self.sessions_index).cloned() else {
+            return;
+        };
+        if let Err(e) = sessions::delete_session(&meta.id) {
+            self.messages
+                .push(ChatItem::Error(format!("failed to delete session: {e}")));
+        }
+        if self.session_id.as_deref() == Some(meta.id.as_str()) {
+            // The open session was deleted; detach so it is not recreated on save.
+            self.session_id = None;
+            self.session_name = None;
+            self.session_created_unix = 0;
+            self.session_last_saved_len = 0;
+        }
+        self.sessions_list = sessions::list_sessions();
+        if self.sessions_index >= self.sessions_list.len() {
+            self.sessions_index = self.sessions_list.len().saturating_sub(1);
+        }
+    }
+
+    pub fn sessions_new(&mut self) {
+        self.clear_chat();
+        self.screen = Screen::Chat;
+    }
+
+    // ─────────────────────────── Conversation Search ───────────────────────────
+
+    pub fn toggle_search(&mut self) {
+        if self.search_active {
+            self.close_search();
+        } else {
+            self.search_active = true;
+            self.search_input.clear();
+            self.search_matches.clear();
+            self.search_current = 0;
+            self.search_scroll_request = false;
+        }
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_active = false;
+        self.search_input.clear();
+        self.search_matches.clear();
+        self.search_current = 0;
+        self.search_scroll_request = false;
+    }
+
+    pub fn on_search_query_changed(&mut self) {
+        self.search_current = 0;
+        self.search_scroll_request = true;
+    }
+
+    pub fn search_next_match(&mut self) {
+        if !self.search_matches.is_empty() {
+            self.search_current = (self.search_current + 1) % self.search_matches.len();
+        }
+        self.search_scroll_request = true;
+    }
+
+    pub fn search_prev_match(&mut self) {
+        if !self.search_matches.is_empty() {
+            if self.search_current == 0 {
+                self.search_current = self.search_matches.len() - 1;
+            } else {
+                self.search_current -= 1;
+            }
+        }
+        self.search_scroll_request = true;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -2001,6 +2400,22 @@ impl App {
                 self.request_undo_confirm();
                 return;
             }
+            "/sessions" => {
+                self.open_sessions();
+                return;
+            }
+            "/save" => {
+                self.messages
+                    .push(ChatItem::Error("usage: /save <name>".to_string()));
+                self.scroll_from_bottom = 0;
+                return;
+            }
+            "/load" => {
+                self.messages
+                    .push(ChatItem::Error("usage: /load <name or id>".to_string()));
+                self.scroll_from_bottom = 0;
+                return;
+            }
             "/key" => {
                 self.key_input.clear();
                 self.key_error = None;
@@ -2089,6 +2504,18 @@ impl App {
                 )));
                 self.scroll_from_bottom = 0;
             }
+            return;
+        }
+
+        // `/save <name>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/save ") {
+            self.cmd_save_session(rest);
+            return;
+        }
+
+        // `/load <name or id>`
+        if let Some(rest) = strip_prefix_ci(trimmed, "/load ") {
+            self.cmd_load_session(rest);
             return;
         }
 
@@ -2424,6 +2851,9 @@ impl App {
 
     pub fn shutdown_cleanup(&mut self) {
         self.cancel_active();
+        if self.session_persistence_enabled {
+            self.save_session_now();
+        }
         self.llama_server.unload();
         for turn in &mut self.undo_stack {
             turn.cleanup_blobs();
@@ -2776,6 +3206,7 @@ impl App {
                 "local model unloaded (60s idle)".to_string(),
             ));
         }
+        self.auto_save_session();
     }
 
     pub fn thinking_elapsed_secs(&self) -> f64 {

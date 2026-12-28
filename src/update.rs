@@ -853,6 +853,12 @@ fn format_bytes(bytes: u64) -> String {
 pub fn prompt_yes_no(prompt: &str) -> io::Result<bool> {
     let stdin = io::stdin();
     let mut handle = stdin.lock();
+    prompt_yes_no_from(&mut handle, prompt)
+}
+
+/// y/n prompt reading from an arbitrary buffered reader (e.g. `/dev/tty` when
+/// stdin carries piped data). The prompt itself is always written to stderr.
+pub fn prompt_yes_no_from(reader: &mut dyn BufRead, prompt: &str) -> io::Result<bool> {
     let mut line = String::new();
     let mut current_prompt = prompt;
 
@@ -860,7 +866,7 @@ pub fn prompt_yes_no(prompt: &str) -> io::Result<bool> {
         eprint!("{current_prompt}");
         io::stderr().flush()?;
         line.clear();
-        let n = handle.read_line(&mut line)?;
+        let n = reader.read_line(&mut line)?;
         if n == 0 {
             return Ok(false);
         }

@@ -11,6 +11,7 @@ use crate::app::{
 use crate::config::SpeedStatsMode;
 use crate::local::{self, LOCAL_MODELS, LocalEffortSupport};
 use crate::markdown;
+use crate::sessions;
 use crate::tools;
 
 const ASCII_TITLE: &[&str] = &[
@@ -62,6 +63,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Settings => draw_settings(frame, app, area),
         Screen::OneshotSettings => draw_oneshot_settings(frame, app, area),
         Screen::Models => draw_models(frame, app, area),
+        Screen::Sessions => draw_sessions(frame, app, area),
         Screen::Chat => draw_chat(frame, app, area),
     }
 }
@@ -789,6 +791,20 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         ("off".to_string(), off_style)
     };
 
+    let session_save_val = if app.session_persistence_enabled {
+        ("on".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
+
+    let session_resume_val = if !app.session_persistence_enabled {
+        ("off (needs auto-save)".to_string(), off_style)
+    } else if app.session_resume_on_launch {
+        ("on".to_string(), on_style)
+    } else {
+        ("off".to_string(), off_style)
+    };
+
     let oneshot_mode = if api::supports_speed_mode(&app.oneshot_model) {
         app.oneshot_speed_mode.display()
     } else {
@@ -808,7 +824,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         val_style,
     );
 
-    let rows: [(&str, (String, Style)); 13] = [
+    let rows: [(&str, (String, Style)); 15] = [
         ("Wolkyen API key", pluto_val),
         ("Fly API key", fly_val),
         model_opt_row,
@@ -821,6 +837,8 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         ("Theme", theme_val),
         ("Speed stats", speed_stats_val),
         ("API cost calculator", cost_calc_val),
+        ("Session auto-save", session_save_val),
+        ("Resume last session", session_resume_val),
         ("Oneshot settings", oneshot_summary),
     ];
 
@@ -1119,6 +1137,246 @@ fn draw_models(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn truncate_inline(s: &str, max_chars: usize) -> String {
+    let single = s.replace(['\r', '\n'], " ");
+    let mut out = String::new();
+    for (i, ch) in single.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn line_plain_text(line: &Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// Rebuild a line with case-insensitive (ASCII) query matches highlighted.
+/// `current` selects the strong style for the active match. Matching is done
+/// in char space so span styles are preserved outside the matched ranges.
+fn highlight_line(
+    line: &Line<'static>,
+    query_lower: &str,
+    current: bool,
+    no_color: bool,
+    p: &crate::theme::ThemePalette,
+) -> Line<'static> {
+    let match_style = if current {
+        if no_color {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+                .fg(p.accent)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        }
+    } else if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
+    };
+
+    // Plain text + per-span char ranges.
+    let mut plain: Vec<char> = Vec::new();
+    let mut span_ranges: Vec<(usize, usize)> = Vec::with_capacity(line.spans.len());
+    for span in &line.spans {
+        let start = plain.len();
+        plain.extend(span.content.chars());
+        span_ranges.push((start, plain.len()));
+    }
+    let query_chars: Vec<char> = query_lower.chars().collect();
+    if query_chars.is_empty() || query_chars.len() > plain.len() {
+        return line.clone();
+    }
+    let plain_lower: Vec<char> = plain.iter().map(|c| c.to_ascii_lowercase()).collect();
+
+    // All match ranges (char indices, end-exclusive).
+    let qlen = query_chars.len();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + qlen <= plain_lower.len() {
+        if plain_lower[i..i + qlen] == query_chars[..] {
+            ranges.push((i, i + qlen));
+            i += qlen;
+        } else {
+            i += 1;
+        }
+    }
+    if ranges.is_empty() {
+        return line.clone();
+    }
+
+    // Rebuild spans, splitting at match boundaries.
+    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    for (span, &(start, end)) in line.spans.iter().zip(span_ranges.iter()) {
+        let content_chars: Vec<char> = span.content.chars().collect();
+        let mut local: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter_map(|&(gs, ge)| {
+                let s = gs.max(start);
+                let e = ge.min(end);
+                (s < e).then_some((s - start, e - start))
+            })
+            .collect();
+        local.sort_unstable();
+        let mut seg_start = 0usize;
+        for (ls, le) in local {
+            if ls > seg_start {
+                out_spans.push(Span::styled(
+                    content_chars[seg_start..ls].iter().collect::<String>(),
+                    span.style,
+                ));
+            }
+            out_spans.push(Span::styled(
+                content_chars[ls..le].iter().collect::<String>(),
+                span.style.patch(match_style),
+            ));
+            seg_start = le;
+        }
+        if seg_start < content_chars.len() {
+            out_spans.push(Span::styled(
+                content_chars[seg_start..].iter().collect::<String>(),
+                span.style,
+            ));
+        }
+    }
+    Line::from(out_spans)
+}
+
+fn format_relative_time(unix: u64) -> String {
+    let diff = sessions::now_unix().saturating_sub(unix);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else if diff < 7 * 86400 {
+        format!("{}d ago", diff / 86400)
+    } else {
+        format!("{}w ago", diff / (7 * 86400))
+    }
+}
+
+fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
+    let no_color = app.no_color;
+    let p = app.theme.palette();
+    let pad_x: u16 = if area.width >= 30 { 2 } else { 1 };
+    let inner_w = area.width.saturating_sub(pad_x * 2).max(10);
+    let inner_x = area.x + pad_x;
+
+    let title_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+    };
+    let bar_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(p.muted)
+    };
+    let active_prefix_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
+    };
+    let active_label_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+    };
+    let muted_style = if no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(p.muted)
+    };
+    let current_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.ok)
+    };
+    let warn_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
+    };
+
+    let rule = "─".repeat(inner_w as usize);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("Sessions", title_style)));
+    lines.push(Line::from(Span::styled(rule.clone(), bar_style)));
+    lines.push(Line::default());
+
+    if app.sessions_list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no saved sessions yet — conversations are auto-saved as you chat",
+            muted_style,
+        )));
+    } else {
+        for (idx, meta) in app.sessions_list.iter().enumerate() {
+            let selected = idx == app.sessions_index;
+            let is_current = app.session_id.as_deref() == Some(meta.id.as_str());
+            let prefix = if selected {
+                Span::styled("> ", active_prefix_style)
+            } else {
+                Span::raw("  ")
+            };
+            let name = meta.display_name();
+            let name_col = format!("{:<32}", truncate_inline(name, 32));
+            let when = format_relative_time(meta.updated_unix);
+            let info = format!("{:<10} {:>4} msgs", when, meta.message_count);
+            let mut spans = vec![
+                prefix,
+                Span::styled(
+                    name_col,
+                    if selected {
+                        active_label_style
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(info, muted_style),
+            ];
+            if is_current {
+                spans.push(Span::styled(" active", current_style));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(rule, bar_style)));
+    if app.sessions_pending_delete {
+        let name = app
+            .sessions_list
+            .get(app.sessions_index)
+            .map(|m| m.display_name().to_string())
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!("delete '{name}'? [y/n]"),
+            warn_style,
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "↑/↓ select · Enter resume · b branch · d delete · n new · Esc back",
+            muted_style,
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner_x,
+            y: area.y,
+            width: inner_w,
+            height: area.height,
+        },
+    );
+}
+
 fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     if app.approval_view_full && app.pending_approval.is_some() {
         draw_full_command_viewer(frame, app, area);
@@ -1312,6 +1570,43 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::default());
     }
 
+    // ── Conversation search (Ctrl+F): locate matches in the rendered lines ──
+    let search_query = if app.search_active {
+        app.search_input.text().trim().to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    if !search_query.is_empty() {
+        app.search_matches = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| line_plain_text(l).to_ascii_lowercase().contains(&search_query))
+            .map(|(i, _)| i)
+            .collect();
+        if app.search_current >= app.search_matches.len() {
+            app.search_current = 0;
+        }
+        let current_line = app.search_matches.get(app.search_current).copied();
+        let mut highlighted: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            if app.search_matches.contains(&i) {
+                highlighted.push(highlight_line(
+                    line,
+                    &search_query,
+                    Some(i) == current_line,
+                    no_color,
+                    &p,
+                ));
+            } else {
+                highlighted.push(line.clone());
+            }
+        }
+        lines = highlighted;
+    } else if app.search_active {
+        app.search_matches.clear();
+        app.search_current = 0;
+    }
+
     let total_lines = lines.len();
     let vp_h = chat_area.height as usize;
     let prev_total = app.last_total_lines;
@@ -1324,6 +1619,16 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let max_scroll = total_lines.saturating_sub(vp_h);
     if app.scroll_from_bottom > max_scroll {
         app.scroll_from_bottom = max_scroll;
+    }
+    if app.search_scroll_request {
+        app.search_scroll_request = false;
+        if !app.search_matches.is_empty() {
+            let idx = app.search_current.min(app.search_matches.len() - 1);
+            let match_line = app.search_matches[idx];
+            // Center the match in the viewport when possible.
+            let target_top = match_line.saturating_sub(vp_h / 2);
+            app.scroll_from_bottom = max_scroll.saturating_sub(target_top);
+        }
     }
     let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom);
 
@@ -1654,6 +1959,47 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Minimal 1-line footer
+    if app.search_active {
+        let query = app.search_input.text().to_string();
+        let find_label_style = if no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+        };
+        let count_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else if query.trim().is_empty() || app.search_matches.is_empty() {
+            Style::default().fg(p.warn)
+        } else {
+            Style::default().fg(p.ok)
+        };
+        let count_text = if query.trim().is_empty() {
+            "type to search".to_string()
+        } else if app.search_matches.is_empty() {
+            "no matches".to_string()
+        } else {
+            format!("{}/{}", app.search_current + 1, app.search_matches.len())
+        };
+        let hint = " · Enter/↓ next · Shift+Enter/↑ prev · Esc close";
+        let hint_style = if no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(p.muted)
+        };
+        let mut spans = vec![
+            Span::styled(" find: ", find_label_style),
+            Span::raw(query),
+            Span::styled(format!("  [{count_text}]"), count_style),
+        ];
+        if spans.iter().map(|s| s.content.chars().count()).sum::<usize>() + hint.len()
+            <= footer_area.width as usize
+        {
+            spans.push(Span::styled(hint, hint_style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), footer_area);
+        return;
+    }
+
     let model_style = if no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {

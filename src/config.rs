@@ -159,6 +159,8 @@ pub struct Config {
     pub theme: ThemeId,
     pub speed_stats_mode: SpeedStatsMode,
     pub cost_calculator_enabled: bool,
+    pub session_persistence_enabled: bool,
+    pub session_resume_on_launch: bool,
     // Oneshot-specific settings
     pub oneshot_model: String,
     pub oneshot_reasoning_effort: ReasoningEffort,
@@ -200,6 +202,8 @@ impl Default for Config {
             theme: ThemeId::default(),
             speed_stats_mode: SpeedStatsMode::default(),
             cost_calculator_enabled: true,
+            session_persistence_enabled: true,
+            session_resume_on_launch: true,
             oneshot_model: default_model(),
             oneshot_reasoning_effort: ReasoningEffort::High,
             oneshot_speed_mode: SpeedMode::Fast,
@@ -266,6 +270,10 @@ struct StoredConfig {
     speed_stats_mode: Option<String>,
     #[serde(default = "default_true")]
     cost_calculator_enabled: bool,
+    #[serde(default = "default_true")]
+    session_persistence_enabled: bool,
+    #[serde(default = "default_true")]
+    session_resume_on_launch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oneshot_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -458,6 +466,8 @@ impl Config {
             theme,
             speed_stats_mode,
             cost_calculator_enabled: stored.cost_calculator_enabled,
+            session_persistence_enabled: stored.session_persistence_enabled,
+            session_resume_on_launch: stored.session_resume_on_launch,
             oneshot_model,
             oneshot_reasoning_effort,
             oneshot_speed_mode,
@@ -522,6 +532,8 @@ impl Config {
             theme: Some(self.theme.as_config_str().to_string()),
             speed_stats_mode: Some(self.speed_stats_mode.as_config_str().to_string()),
             cost_calculator_enabled: self.cost_calculator_enabled,
+            session_persistence_enabled: self.session_persistence_enabled,
+            session_resume_on_launch: self.session_resume_on_launch,
             oneshot_model: Some(api::normalize_model(&self.oneshot_model)),
             oneshot_reasoning_effort: Some(self.oneshot_reasoning_effort.as_api_str().to_string()),
             oneshot_speed_mode: Some(self.oneshot_speed_mode.as_config_str().to_string()),
@@ -547,7 +559,7 @@ impl Config {
     }
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -565,7 +577,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 /// Write `bytes` to a brand-new temp file created with `0o600` permissions on Unix
 /// (eliminating any write-then-chmod race window), sync it, and atomically rename into place.
-fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;

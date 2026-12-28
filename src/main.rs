@@ -5,6 +5,7 @@ mod input;
 mod local;
 mod markdown;
 mod oneshot;
+mod sessions;
 mod theme;
 mod tools;
 mod ui;
@@ -60,8 +61,18 @@ async fn main() -> io::Result<()> {
                 return Ok(());
             }
             "oneshot" => {
-                let prompt = args[1..].join(" ");
-                let code = oneshot::run_oneshot(prompt).await;
+                let mut json = false;
+                let mut assume_yes = false;
+                let mut prompt_parts: Vec<String> = Vec::new();
+                for a in args.iter().skip(1) {
+                    match a.as_str() {
+                        "--json" => json = true,
+                        "--yes" | "-y" => assume_yes = true,
+                        _ => prompt_parts.push(a.clone()),
+                    }
+                }
+                let prompt = prompt_parts.join(" ");
+                let code = oneshot::run_oneshot(prompt, json, assume_yes).await;
                 if code != 0 {
                     std::process::exit(code);
                 }
@@ -78,7 +89,9 @@ async fn main() -> io::Result<()> {
                 println!(
                     "plutochat {} — Minimalist TUI for Wolkyen API & Local Models\n\n\
                      USAGE:\n  pluto [OPTIONS | COMMAND]\n  plutochat [OPTIONS | COMMAND]\n  plutocli [OPTIONS | COMMAND]\n\n\
-                     COMMANDS:\n  update               Check for updates and update in-place\n  oneshot \"<prompt>\"   Run headlessly with auto-approved bash and print final answer\n\n\
+                     COMMANDS:\n  update               Check for updates and update in-place\n  oneshot [OPTIONS] \"<prompt>\"   Run headlessly with auto-approved bash and print final answer\n\n\
+                     ONESHOT OPTIONS:\n  --json               Print the final answer as a JSON object (for scripting)\n  --yes, -y            Skip the y/n confirmation (required when stdin is piped without a TTY)\n\n\
+                     ONESHOT STDIN:\n  Piped stdin is appended to the prompt:\n    cat error.log | pluto oneshot \"explain this\"\n    git diff | pluto oneshot --json --yes \"review this\"\n\n\
                      OPTIONS:\n  --reset-key          Re-enter your Wolkyen API key\n  -v, --version        Print version\n  -h, --help           Print help",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -218,6 +231,7 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
             Screen::Settings => handle_settings_key(app, key),
             Screen::OneshotSettings => handle_oneshot_settings_key(app, key),
             Screen::Models => handle_models_key(app, key),
+            Screen::Sessions => handle_sessions_key(app, key),
             Screen::Chat => handle_chat_key(app, key),
         },
         Event::Paste(text) => match app.screen {
@@ -246,7 +260,8 @@ fn handle_terminal_event(app: &mut App, ev: Event) {
             Screen::OnboardingWolkyenWarn
             | Screen::Settings
             | Screen::OneshotSettings
-            | Screen::Models => {}
+            | Screen::Models
+            | Screen::Sessions => {}
         },
         Event::Mouse(mouse) if app.screen == Screen::Chat => match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -505,6 +520,78 @@ fn handle_models_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn handle_sessions_key(app: &mut App, key: KeyEvent) {
+    if app.sessions_pending_delete {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                app.sessions_confirm_delete();
+            }
+            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Esc, _) => {
+                app.sessions_cancel_delete();
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                app.sessions_cancel_delete();
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+            app.close_sessions();
+        }
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            app.close_sessions();
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => app.sessions_move_up(),
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => app.sessions_move_down(),
+        (KeyCode::Enter, _) => app.sessions_resume_selected(),
+        (KeyCode::Char('b'), KeyModifiers::NONE) => app.sessions_branch_selected(),
+        (KeyCode::Char('d'), KeyModifiers::NONE) | (KeyCode::Delete, _) => {
+            app.sessions_request_delete()
+        }
+        (KeyCode::Char('n'), KeyModifiers::NONE) => app.sessions_new(),
+        _ => {}
+    }
+}
+
+fn handle_search_key(app: &mut App, key: KeyEvent) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _)
+        | (KeyCode::Char('f'), KeyModifiers::CONTROL)
+        | (KeyCode::Char('c'), KeyModifiers::CONTROL) => app.close_search(),
+        (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => app.search_prev_match(),
+        (KeyCode::Enter, _) => app.search_next_match(),
+        (KeyCode::Up, _) => app.search_prev_match(),
+        (KeyCode::Down, _) => app.search_next_match(),
+        (KeyCode::PageUp, _) => app.scroll_up(10),
+        (KeyCode::PageDown, _) => app.scroll_down(10),
+        (KeyCode::Backspace, _) => {
+            app.search_input.backspace();
+            app.on_search_query_changed();
+        }
+        (KeyCode::Delete, _) => {
+            app.search_input.delete();
+            app.on_search_query_changed();
+        }
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+            app.search_input.clear();
+            app.on_search_query_changed();
+        }
+        (KeyCode::Left, _) => app.search_input.move_left(),
+        (KeyCode::Right, _) => app.search_input.move_right(),
+        (KeyCode::Home, _) => app.search_input.move_home(),
+        (KeyCode::End, _) => app.search_input.move_end(),
+        (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            app.search_input.insert_char(c);
+            app.on_search_query_changed();
+        }
+        _ => {}
+    }
+}
+
 fn handle_chat_key(app: &mut App, key: KeyEvent) {
     if app.pending_approval.is_some() {
         match (key.code, key.modifiers) {
@@ -578,6 +665,12 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    // Ctrl+F conversation search captures keys while open
+    if app.search_active {
+        handle_search_key(app, key);
+        return;
+    }
+
     let slash_open = !app.filtered_slash_commands().is_empty();
 
     match (key.code, key.modifiers) {
@@ -609,6 +702,9 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
             if !app.is_busy() {
                 app.clear_chat();
             }
+        }
+        (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+            app.toggle_search();
         }
         (KeyCode::Enter, m)
             if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>

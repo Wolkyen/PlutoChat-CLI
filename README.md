@@ -8,9 +8,7 @@ Single native Rust binary (~2.4 MB, ~4.5 MB RAM) with zero runtime dependencies.
 
 - **Cloud & Local Mode (`/model` & `/local`):** Switch between `Pluto 1.8`, `Pluto 1.8 Lite` (`Fast` / `Ultrafast`), `Minico M2`, and private on-device GGUF models (`Nanbeige 4.3 3B`, `Spark X2.6 4B`, `LFM3 1.7B` in `Q4_K_M` with 64k Q8 KV cache, 16k output limit, temp `0.3`, and 60s idle auto-unload) via auto-detected `CUDA`, `Vulkan` (AMD & Intel GPUs), `Metal` (macOS), or `CPU` `llama.cpp`.
 - **Built-in tools (`bash`, `web_fetch`, optional Fly search):** Strict `y`/`n`-approved `bash` (PowerShell on Windows, with disk-backed 128 MiB-capped `/undo` snapshots and a scrollable full-command viewer), clean plain-text `web_fetch` (2,000-char cap, no Fly key needed), and optional [Fly API](https://wolkyen.com/fly-api) web search + ephemeral `/fly answer "prompt"`.
-- **Headless one-shot mode (`pluto oneshot "<prompt>"`):** Runs tasks with auto-approved bash (after `y`/`n` confirmation) and prints only the final answer, with dedicated Oneshot settings in `/settings`. Supports **stdin piping** (`cat error.log | pluto oneshot "explain this"`), **`--json`** machine-readable output, and **`--yes`** to skip confirmation for scripting.
-- **Session persistence:** Conversations auto-save as JSONL to `~/.config/plutochat/sessions/` and resume on launch. Browse, resume, branch, or delete past conversations with `/sessions`, name them with `/save <name>`, and reload them with `/load <name>`. Fully toggleable in `/settings` (auto-save + resume-on-launch).
-- **In-conversation search (`Ctrl+F`):** Search the scrollback with live match highlighting, match count, and jump-to-match navigation.
+- **Headless one-shot mode (`pluto oneshot "<prompt>"`):** Runs tasks with auto-approved bash (after `y`/`n` confirmation) and prints only the final answer, with dedicated Oneshot settings in `/settings`.
 - **Signed self-updater (`pluto update`):** Auto-detects 6 OS/arch targets, verifies offline Ed25519-signed checksums, and updates in-place while keeping your settings and encrypted API keys.
 
 ## Setup

@@ -284,7 +284,8 @@ struct LocalChatRequest {
     model: String,
     messages: Vec<ApiMessage>,
     stream: bool,
-    stream_options: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
     max_tokens: u32,
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -675,6 +676,72 @@ pub fn stream_chat(
     })
 }
 
+/// Simple non-streaming chat completion against a local `llama-server`.
+/// Used for one-shot local tasks like `/compact` summarization.
+/// Returns the assistant's response text or an error string.
+pub async fn local_chat_simple(
+    client: reqwest::Client,
+    port: u16,
+    local_model_id: String,
+    messages: Vec<ApiMessage>,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let body = LocalChatRequest {
+        model: local_model_id,
+        messages,
+        stream: false,
+        stream_options: None,
+        max_tokens,
+        temperature: local::LOCAL_TEMPERATURE,
+        reasoning_effort: None,
+        chat_template_kwargs: None,
+        tools: None,
+    };
+
+    let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let resp = client
+        .post(&endpoint)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("local llama-server error: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let short = text.trim();
+        if short.is_empty() {
+            return Err(format!("local llama-server error ({code})"));
+        }
+        return Err(format!(
+            "local llama-server error ({code}): {}",
+            truncate_str(short, 140)
+        ));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("failed to parse local response: {e}"))?;
+
+    let content = json
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if content.is_empty() {
+        return Err("local model returned empty response".to_string());
+    }
+
+    Ok(content)
+}
+
 /// Stream a chat completion against a local `llama-server` on `127.0.0.1:<port>`.
 /// Always enforces 16k output limit (`max_tokens: 16384`, including reasoning) and `temperature: 0.3`.
 pub fn stream_local_chat(
@@ -705,7 +772,7 @@ pub fn stream_local_chat(
             model: local_model_id,
             messages,
             stream: true,
-            stream_options: json!({ "include_usage": true }),
+            stream_options: Some(json!({ "include_usage": true })),
             max_tokens: local::LOCAL_MAX_TOKENS,
             temperature: local::LOCAL_TEMPERATURE,
             reasoning_effort: reasoning_effort_param,

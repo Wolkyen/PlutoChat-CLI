@@ -66,6 +66,9 @@ All subcommands work identically with `pluto`, `plutochat`, and `plutocli`:
 | `pluto oneshot "<prompt>"` | Headless mode with auto-approved bash (requires bash ON + `y`/`n` confirmation) |
 | `pluto oneshot --json "<prompt>"` | Same, but prints the final answer as a JSON object (for scripting) |
 | `pluto oneshot --yes "<prompt>"` | Skip the `y`/`n` confirmation (for non-interactive scripting) |
+| `pluto oneshot -s <name> "<prompt>"` | Load a saved session, append the exchange, save back |
+| `pluto oneshot --save-as <name> "<prompt>"` | Save this exchange as a new session (viewable in `/sessions`) |
+| `pluto oneshot --resume "<prompt>"` | Continue the most recent session non-interactively |
 | `cat file.log \| pluto oneshot "explain this"` | Pipe stdin into the prompt ( fenced as a code block ) |
 | `pluto --reset-key` | Re-enter your Wolkyen API key |
 | `pluto --version` / `--help` | Print version or help |
@@ -99,6 +102,7 @@ Type `/` in chat to open the interactive command menu (`↑`/`↓` select, `Tab`
 | `/sessions` | Browse saved sessions — `Enter` resume, `b` branch, `d` delete, `n` new |
 | `/save <name>` | Name & save the current session |
 | `/load <name>` | Load a saved session by name or id |
+| `/compact` | Summarize conversation via local model (frees context space). Auto-triggers on context-full errors when local mode is set up. |
 | `/settings` | Open interactive settings menu (`Esc` saves & closes) |
 | `/key` | Update Wolkyen API key |
 | `/fly` or `/fly <key>` | Add or update optional Fly API key |

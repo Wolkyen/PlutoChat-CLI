@@ -63,16 +63,34 @@ async fn main() -> io::Result<()> {
             "oneshot" => {
                 let mut json = false;
                 let mut assume_yes = false;
+                let mut session_name: Option<String> = None;
+                let mut save_as: Option<String> = None;
+                let mut resume = false;
                 let mut prompt_parts: Vec<String> = Vec::new();
-                for a in args.iter().skip(1) {
-                    match a.as_str() {
+                let mut i = 1;
+                while i < args.len() {
+                    match args[i].as_str() {
                         "--json" => json = true,
                         "--yes" | "-y" => assume_yes = true,
-                        _ => prompt_parts.push(a.clone()),
+                        "--resume" => resume = true,
+                        "-s" | "--session" => {
+                            i += 1;
+                            if i < args.len() {
+                                session_name = Some(args[i].clone());
+                            }
+                        }
+                        "--save-as" => {
+                            i += 1;
+                            if i < args.len() {
+                                save_as = Some(args[i].clone());
+                            }
+                        }
+                        _ => prompt_parts.push(args[i].clone()),
                     }
+                    i += 1;
                 }
                 let prompt = prompt_parts.join(" ");
-                let code = oneshot::run_oneshot(prompt, json, assume_yes).await;
+                let code = oneshot::run_oneshot(prompt, json, assume_yes, session_name, save_as, resume).await;
                 if code != 0 {
                     std::process::exit(code);
                 }
@@ -90,7 +108,7 @@ async fn main() -> io::Result<()> {
                     "plutochat {} — Minimalist TUI for Wolkyen API & Local Models\n\n\
                      USAGE:\n  pluto [OPTIONS | COMMAND]\n  plutochat [OPTIONS | COMMAND]\n  plutocli [OPTIONS | COMMAND]\n\n\
                      COMMANDS:\n  update               Check for updates and update in-place\n  oneshot [OPTIONS] \"<prompt>\"   Run headlessly with auto-approved bash and print final answer\n\n\
-                     ONESHOT OPTIONS:\n  --json               Print the final answer as a JSON object (for scripting)\n  --yes, -y            Skip the y/n confirmation (required when stdin is piped without a TTY)\n\n\
+                     ONESHOT OPTIONS:\n  --json               Print the final answer as a JSON object (for scripting)\n  --yes, -y            Skip the y/n confirmation (required when stdin is piped without a TTY)\n  -s, --session <name>  Load a saved session, append the exchange, save back\n  --save-as <name>     Save this exchange as a new session (viewable in /sessions)\n  --resume             Continue the most recent session non-interactively\n\n\
                      ONESHOT STDIN:\n  Piped stdin is appended to the prompt:\n    cat error.log | pluto oneshot \"explain this\"\n    git diff | pluto oneshot --json --yes \"review this\"\n\n\
                      OPTIONS:\n  --reset-key          Re-enter your Wolkyen API key\n  -v, --version        Print version\n  -h, --help           Print help",
                     env!("CARGO_PKG_VERSION")
@@ -209,6 +227,11 @@ async fn run_loop(
             maybe_ready = app.local_ready_rx.recv() => {
                 if let Some(res) = maybe_ready {
                     app.handle_local_ready_result(res);
+                }
+            }
+            maybe_compact = app.compact_rx.recv() => {
+                if let Some(res) = maybe_compact {
+                    app.handle_compact_result(res);
                 }
             }
             _ = tick.tick() => {

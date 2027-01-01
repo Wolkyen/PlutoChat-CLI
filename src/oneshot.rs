@@ -4,7 +4,9 @@ use std::io::{self, Read, Write};
 use tokio::sync::mpsc;
 
 use crate::api::{self, ApiMessage, StreamEvent, StreamUsage};
+use crate::app::ChatItem;
 use crate::config::Config;
+use crate::sessions::{self, SessionMeta};
 use crate::tools;
 use crate::update;
 
@@ -25,6 +27,32 @@ fn fail(json: bool, msg: &str) -> i32 {
         eprintln!("error: {msg}");
     }
     1
+}
+
+/// Convert an ApiMessage to a ChatItem for session display purposes.
+fn api_msg_to_chat_item(msg: &ApiMessage) -> Option<ChatItem> {
+    match msg.role.as_str() {
+        "user" => msg.content.as_ref().map(|c| ChatItem::User(c.clone())),
+        "assistant" => {
+            if let Some(calls) = &msg.tool_calls {
+                let names: Vec<&str> = calls.iter().map(|c| c.function.name.as_str()).collect();
+                Some(ChatItem::ToolNote(format!("tools: {}", names.join(", "))))
+            } else {
+                msg.content.as_ref().map(|c| ChatItem::Assistant(c.clone()))
+            }
+        }
+        "tool" => {
+            let content = msg.content.as_deref().unwrap_or("");
+            let truncated: String = content.chars().take(120).collect();
+            Some(ChatItem::ToolNote(format!("tool result: {truncated}")))
+        }
+        _ => None,
+    }
+}
+
+/// Reconstruct display messages from API history.
+fn api_history_to_display(history: &[ApiMessage]) -> Vec<ChatItem> {
+    history.iter().filter_map(api_msg_to_chat_item).collect()
 }
 
 #[cfg(unix)]
@@ -72,7 +100,14 @@ fn read_piped_stdin() -> Option<String> {
     Some(text)
 }
 
-pub async fn run_oneshot(prompt: String, json: bool, assume_yes: bool) -> i32 {
+pub async fn run_oneshot(
+    prompt: String,
+    json: bool,
+    assume_yes: bool,
+    session_name: Option<String>,
+    save_as: Option<String>,
+    resume: bool,
+) -> i32 {
     use std::io::IsTerminal;
 
     let stdin_is_piped = !io::stdin().is_terminal();
@@ -89,7 +124,7 @@ pub async fn run_oneshot(prompt: String, json: bool, assume_yes: bool) -> i32 {
         (true, None) => {
             return fail(
                 json,
-                "usage: pluto oneshot [--json] [--yes] \"<prompt>\"  (or pipe text via stdin)",
+                "usage: pluto oneshot [--json] [--yes] [-s <name>|--resume|--save-as <name>] \"<prompt>\"  (or pipe text via stdin)",
             );
         }
         (true, Some(data)) => data,
@@ -117,6 +152,62 @@ pub async fn run_oneshot(prompt: String, json: bool, assume_yes: bool) -> i32 {
             "One-shot mode requires the bash tool to be enabled in /settings.",
         );
     }
+
+    // ── Session loading ──
+    // Determine which session to load (if any) and which to save back to.
+    let mut loaded_session_id: Option<String> = None;
+    let mut loaded_session_name: Option<String> = None;
+    let mut loaded_created_unix: u64 = 0;
+    let mut history: Vec<ApiMessage> = Vec::new();
+
+    if resume {
+        match sessions::latest_session() {
+            Some(meta) => {
+                match sessions::load_session(&meta.id) {
+                    Ok(Some(data)) => {
+                        history = data.api_history;
+                        loaded_session_id = Some(data.meta.id.clone());
+                        loaded_session_name = data.meta.name.clone();
+                        loaded_created_unix = data.meta.created_unix;
+                        if !json {
+                            eprintln!("resuming session '{}'", data.meta.display_name());
+                        }
+                    }
+                    _ => {
+                        return fail(json, "failed to load most recent session");
+                    }
+                }
+            }
+            None => {
+                return fail(json, "no saved sessions found — run 'pluto' and chat first, or use --save-as");
+            }
+        }
+    } else if let Some(name) = &session_name {
+        match sessions::find_session(name) {
+            Some(meta) => {
+                match sessions::load_session(&meta.id) {
+                    Ok(Some(data)) => {
+                        history = data.api_history;
+                        loaded_session_id = Some(data.meta.id.clone());
+                        loaded_session_name = data.meta.name.clone();
+                        loaded_created_unix = data.meta.created_unix;
+                        if !json {
+                            eprintln!("loaded session '{}'", data.meta.display_name());
+                        }
+                    }
+                    _ => {
+                        return fail(json, &format!("failed to load session '{name}'"));
+                    }
+                }
+            }
+            None => {
+                return fail(json, &format!("no session matching '{name}' — see /sessions in the TUI"));
+            }
+        }
+    }
+
+    // Append the new prompt to history
+    history.push(ApiMessage::user(prompt.clone()));
 
     if !assume_yes {
         // When stdin carries piped data it cannot also carry the y/n answer;
@@ -155,7 +246,6 @@ pub async fn run_oneshot(prompt: String, json: bool, assume_yes: bool) -> i32 {
 
     let enable_web_search = cfg.oneshot_web_mode.uses_fly() && cfg.fly_api_key.is_some();
     let enable_web_fetch = cfg.oneshot_web_mode.uses_fetch();
-    let mut history: Vec<ApiMessage> = vec![ApiMessage::user(prompt.clone())];
     let mut bash_rounds_used: u32 = 0;
     let mut web_rounds_used: u8 = 0;
     let mut blocked_rounds: u8 = 0;
@@ -333,6 +423,50 @@ pub async fn run_oneshot(prompt: String, json: bool, assume_yes: bool) -> i32 {
         }
 
         let final_answer = content.trim();
+
+        // ── Session saving ──
+        // Save back to the loaded session, or create a new one with --save-as.
+        let should_save = loaded_session_id.is_some() || save_as.is_some();
+        if should_save {
+            let (session_id, session_name, created_unix) = if let Some(ref name) = save_as {
+                // Create a new session
+                let id = sessions::new_session_id();
+                (id, Some(name.clone()), sessions::now_unix())
+            } else {
+                (
+                    loaded_session_id.clone().unwrap_or_default(),
+                    loaded_session_name.clone(),
+                    loaded_created_unix,
+                )
+            };
+
+            // Reconstruct display messages from the full history
+            let display_messages = api_history_to_display(&history);
+
+            let meta = SessionMeta {
+                id: session_id.clone(),
+                name: session_name.clone(),
+                created_unix: if created_unix == 0 { sessions::now_unix() } else { created_unix },
+                updated_unix: sessions::now_unix(),
+                model: cfg.oneshot_model.clone(),
+                message_count: display_messages.len(),
+            };
+
+            match sessions::save_session(&meta, &display_messages, &history) {
+                Ok(()) => {
+                    if !json {
+                        let label = session_name.as_deref().unwrap_or(&session_id);
+                        eprintln!("saved to session '{label}'");
+                    }
+                }
+                Err(e) => {
+                    if !json {
+                        eprintln!("warning: failed to save session: {e}");
+                    }
+                }
+            }
+        }
+
         if json {
             let out = serde_json::json!({
                 "ok": true,

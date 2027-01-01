@@ -160,6 +160,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { cmd: "/sessions", desc: "Browse saved sessions (resume / branch / delete)", needs_arg: false },
     SlashCommand { cmd: "/save", desc: "Name & save the current session", needs_arg: true },
     SlashCommand { cmd: "/load", desc: "Load a saved session by name or id", needs_arg: true },
+    SlashCommand { cmd: "/compact", desc: "Summarize conversation via local model (frees context)", needs_arg: false },
     SlashCommand { cmd: "/settings", desc: "Open settings", needs_arg: false },
     SlashCommand { cmd: "/clear", desc: "Clear conversation", needs_arg: false },
     SlashCommand { cmd: "/key", desc: "Update Wolkyen API key", needs_arg: false },
@@ -335,6 +336,12 @@ pub struct App {
     pub local_setup_rx: mpsc::UnboundedReceiver<LocalSetupEvent>,
     local_ready_tx: mpsc::UnboundedSender<Result<u16, String>>,
     pub local_ready_rx: mpsc::UnboundedReceiver<Result<u16, String>>,
+    compact_tx: mpsc::UnboundedSender<Result<String, String>>,
+    pub compact_rx: mpsc::UnboundedReceiver<Result<String, String>>,
+    /// When true, a successful compact should retry the last user message.
+    auto_compact_retry: bool,
+    /// The user message to re-send after auto-compact succeeds.
+    auto_compact_retry_msg: Option<String>,
     active_task: Option<JoinHandle<()>>,
     local_setup_task: Option<JoinHandle<()>>,
 }
@@ -348,6 +355,7 @@ impl App {
         let (update_check_tx, update_check_rx) = mpsc::unbounded_channel();
         let (local_setup_tx, local_setup_rx) = mpsc::unbounded_channel();
         let (local_ready_tx, local_ready_rx) = mpsc::unbounded_channel();
+        let (compact_tx, compact_rx) = mpsc::unbounded_channel();
         let no_color = std::env::var_os("NO_COLOR").is_some();
 
         let (initial_screen, cfg, from_initial_onboarding, trigger_local_upgrade) =
@@ -506,6 +514,10 @@ impl App {
             local_setup_rx,
             local_ready_tx,
             local_ready_rx,
+            compact_tx,
+            compact_rx,
+            auto_compact_retry: false,
+            auto_compact_retry_msg: None,
             active_task: None,
             local_setup_task: None,
         };
@@ -2146,6 +2158,143 @@ impl App {
         self.screen = Screen::Chat;
     }
 
+    // ─────────────────────────── Compact (local summarization) ───────────────────────────
+
+    /// Handle `/compact`: summarize the conversation using the local model,
+    /// then replace the API history with the summary to free context space.
+    pub fn request_compact(&mut self) {
+        if !self.has_local_configured() {
+            self.messages.push(ChatItem::Error(
+                "/compact requires local mode. Set up a local model with /local first.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+
+        if self.api_history.len() < 4 {
+            self.messages.push(ChatItem::Error(
+                "Not enough conversation to compact (need at least 4 messages).".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        }
+
+        let Some(port) = self.llama_server.port else {
+            self.messages.push(ChatItem::Error(
+                "Local model is not loaded. Send a message in local mode (/local) first, then try /compact.".to_string(),
+            ));
+            self.scroll_from_bottom = 0;
+            return;
+        };
+
+        // Build the summarization request from the current history.
+        // We ask the local model to produce a dense summary that preserves
+        // key facts, decisions, code changes, and open questions.
+        let mut summary_messages: Vec<ApiMessage> = Vec::new();
+        summary_messages.push(ApiMessage::user(
+            "Summarize the following conversation concisely. Preserve all key facts, decisions, \
+             code changes, file paths, error messages, and open questions. The summary will replace \
+             the full history as context for future messages, so be thorough but dense. \
+             Do not add commentary — output only the summary.".to_string(),
+        ));
+        for msg in &self.api_history {
+            summary_messages.push(msg.clone());
+        }
+        summary_messages.push(ApiMessage::user(
+            "Now write the summary of the above conversation:".to_string(),
+        ));
+
+        let local_id = self
+            .local_model_id
+            .clone()
+            .unwrap_or_else(|| "local".to_string());
+        let client = self.http.clone();
+        let tx = self.compact_tx.clone();
+        let msg_count = self.api_history.len();
+
+        self.tool_status = Some(format!("compacting {msg_count} messages via local model..."));
+        self.scroll_from_bottom = 0;
+
+        let handle = tokio::spawn(async move {
+            let result = api::local_chat_simple(client, port, local_id, summary_messages, 4096).await;
+            let _ = tx.send(result);
+        });
+        self.active_task = Some(handle);
+    }
+
+    /// Handle the result of a `/compact` summarization request.
+    pub fn handle_compact_result(&mut self, result: Result<String, String>) {
+        self.active_task = None;
+        self.tool_status = None;
+
+        match result {
+            Ok(summary) => {
+                let old_count = self.api_history.len();
+                let old_chars: usize = self.api_history
+                    .iter()
+                    .filter_map(|m| m.content.as_ref())
+                    .map(|c| c.len())
+                    .sum();
+
+                // Replace the entire API history with the summary.
+                // We frame it as a user message containing the summary so the
+                // model treats it as established context.
+                self.api_history.clear();
+                self.api_history.push(ApiMessage::user(format!(
+                    "[Conversation summary — earlier messages were compacted]\n\n{summary}"
+                )));
+
+                let new_chars: usize = self.api_history
+                    .iter()
+                    .filter_map(|m| m.content.as_ref())
+                    .map(|c| c.len())
+                    .sum();
+
+                // Clear undo stack since the history no longer maps to it.
+                for turn in &mut self.undo_stack {
+                    turn.cleanup_blobs();
+                }
+                self.undo_stack.clear();
+
+                self.messages.push(ChatItem::ToolNote(format!(
+                    "compacted: {old_count} messages ({old_chars} chars) → summary ({new_chars} chars)"
+                )));
+                self.scroll_from_bottom = 0;
+
+                // Force a session re-save with the compacted history.
+                self.session_last_saved_len = 0;
+
+                // If this was an auto-compact (triggered by context-full error),
+                // retry the user's last message now that there's room.
+                if self.auto_compact_retry {
+                    self.auto_compact_retry = false;
+                    if let Some(msg) = self.auto_compact_retry_msg.take() {
+                        self.messages.push(ChatItem::ToolNote(
+                            "retrying after compact...".to_string(),
+                        ));
+                        self.api_history.push(ApiMessage::user(msg.clone()));
+                        self.messages.push(ChatItem::User(msg));
+                        self.scroll_from_bottom = 0;
+                        self.start_assistant_turn();
+                    }
+                }
+            }
+            Err(e) => {
+                // If this was an auto-compact, surface the original context error too.
+                if self.auto_compact_retry {
+                    self.auto_compact_retry = false;
+                    self.auto_compact_retry_msg = None;
+                    self.messages.push(ChatItem::Error(format!(
+                        "auto-compact failed: {e} — context window is still full"
+                    )));
+                } else {
+                    self.messages.push(ChatItem::Error(format!("compact failed: {e}")));
+                }
+                self.scroll_from_bottom = 0;
+            }
+        }
+    }
+
     // ─────────────────────────── Conversation Search ───────────────────────────
 
     pub fn toggle_search(&mut self) {
@@ -2402,6 +2551,10 @@ impl App {
             }
             "/sessions" => {
                 self.open_sessions();
+                return;
+            }
+            "/compact" => {
+                self.request_compact();
                 return;
             }
             "/save" => {
@@ -2931,8 +3084,36 @@ impl App {
                         }
                     }
                 }
-                self.messages.push(ChatItem::Error(err));
                 self.finish_stream(false, false, false);
+
+                // Auto-compact on context-full errors when local mode is available.
+                if is_context_full_error(&err) && self.has_local_configured() {
+                    // Check if the local server is running before committing to auto-compact.
+                    if self.llama_server.port.is_none() {
+                        self.messages.push(ChatItem::Error(format!(
+                            "{err}\n\n(context window full — start local mode with /local to enable auto-compact)"
+                        )));
+                        return;
+                    }
+
+                    // Extract the last user message so we can retry after compacting.
+                    let last_user_msg = self.api_history
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "user")
+                        .and_then(|m| m.content.clone());
+
+                    self.messages.push(ChatItem::ToolNote(
+                        "context window full — auto-compacting via local model...".to_string(),
+                    ));
+                    self.scroll_from_bottom = 0;
+                    self.auto_compact_retry = true;
+                    self.auto_compact_retry_msg = last_user_msg;
+                    self.request_compact();
+                    return;
+                }
+
+                self.messages.push(ChatItem::Error(err));
             }
         }
     }
@@ -3556,6 +3737,24 @@ impl App {
         self.active_output_chars = 0;
         self.active_usage = None;
     }
+}
+
+/// Detect whether an API error message indicates the context window is full.
+/// Matches common error patterns from both cloud APIs and llama-server.
+fn is_context_full_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("max context")
+        || lower.contains("too many tokens")
+        || lower.contains("token limit")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context window is full")
+        || lower.contains("exceeds the context")
+        || lower.contains("exceeds context")
+        || (lower.contains("context") && lower.contains("full"))
+        || (lower.contains("context") && lower.contains("exceed"))
 }
 
 fn truncate_inline(s: &str, max_chars: usize) -> String {
